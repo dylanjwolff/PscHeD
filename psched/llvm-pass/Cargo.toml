@@ -1,0 +1,12 @@
+[package]
+name = "psched-llvm-pass"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "psched_llvm_pass"
+crate-type = ["cdylib"]
+
+[dependencies]
+llvm-plugin = { version = "0.6", features = ["llvm18-0"] }

@@ -1,12 +1,12 @@
-# Unrelated workspace members – not needed to build/test rsched
+# Unrelated workspace members – not needed to build/test psched
 shuttle/
 sqlite/
 zigsched/
 
 # Cargo build artifacts (large)
-rsched/target/
+psched/target/
 
 # Pre-built binary-instrumentation tooling and generated output.
 # The binary_instrumentation tests skip gracefully when e9tool is absent.
-rsched/binary-instrumentation/e9patch/
-rsched/binary-instrumentation/instrumented/
+psched/binary-instrumentation/e9patch/
+psched/binary-instrumentation/instrumented/
