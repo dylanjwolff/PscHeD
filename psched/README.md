@@ -453,3 +453,7 @@ docker run --rm --security-opt seccomp=unconfined psched
 ```
 
 Linux x86_64 is currently the only supported platform.
+
+## License
+
+MIT; see [LICENSE](../LICENSE). You may use, modify, and redistribute psched freely, provided the copyright and license notice are kept.
