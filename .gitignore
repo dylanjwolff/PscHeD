@@ -1,6 +1,6 @@
 zigsched
-rsched/target
-rsched/binary-instrumentation/instrumented
+psched/target
+psched/binary-instrumentation/instrumented
 shuttle
 sqlite
 

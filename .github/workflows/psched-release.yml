@@ -1,0 +1,36 @@
+name: psched release
+
+on:
+  push:
+    tags:
+      - "psched-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch submodules
+        run: .github/fetch-submodules.sh
+      - name: Restore release build cache
+        uses: actions/cache@v4
+        with:
+          path: psched/target/psched-artifacts
+          key: psched-release-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            psched-release-${{ runner.os }}-
+      - name: Build release image
+        run: docker buildx build --progress=plain --cache-to type=gha,mode=max --cache-from type=gha -t psched .
+      - name: Build and package all providers
+        run: >-
+          docker run --security-opt seccomp=unconfined
+          -v "$PWD/psched/target/psched-artifacts:/workspace/target/psched-artifacts"
+          -v "$PWD/psched/dist:/workspace/dist"
+          psched cargo xtask package all --provider all --out /workspace/dist
+      - name: Upload release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" psched/dist/*.tar.zst --generate-notes

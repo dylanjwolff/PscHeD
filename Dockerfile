@@ -7,7 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 #   gcc-13-plugin-dev  – GCC plugin headers used by the glibc instrumentation pass
 #   clang-18           – used by integration tests (sanitizer builds, seccomp, binary instrumentation)
 #   libclang-rt-18-dev – Clang sanitizer runtimes used by the sanitizer tests
-#   llvm-18-dev        – provides llvm-config-18 and LLVM 18 libraries required by rsched-llvm-pass
+#   llvm-18-dev        – provides llvm-config-18 and LLVM 18 libraries required by psched-llvm-pass
 #                        (llvm-plugin crate, features = ["llvm18-0"] → llvm-sys 180.x)
 RUN apt-get update && apt-get install -y \
     build-essential \
@@ -32,7 +32,7 @@ RUN update-alternatives --install /usr/bin/clang      clang      /usr/bin/clang-
 # Tell llvm-sys 180.x where the LLVM 18 installation lives.
 ENV LLVM_SYS_180_PREFIX=/usr/lib/llvm-18
 
-# Install Rust nightly (rsched uses unstable features such as link_llvm_intrinsics).
+# Install Rust nightly (psched uses unstable features such as link_llvm_intrinsics).
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --default-toolchain nightly --no-modify-path
 ENV PATH="/root/.cargo/bin:${PATH}"
@@ -40,6 +40,6 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 RUN rustup target add x86_64-unknown-linux-musl
 
 WORKDIR /workspace
-COPY rsched/ .
+COPY psched/ .
 
 CMD ["cargo", "xtask", "test", "source", "--provider", "all"]

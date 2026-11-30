@@ -68,11 +68,11 @@ install_rust() {
 }
 
 persist_environment() {
-  local marker="# rsched toolchain, LLVM 18 (added by .agents/setup)"
+  local marker="# psched toolchain, LLVM 18 (added by .agents/setup)"
   if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
     cat >>"$HOME/.bash_profile" <<'EOF'
 
-# rsched toolchain, LLVM 18 (added by .agents/setup)
+# psched toolchain, LLVM 18 (added by .agents/setup)
 case ":$PATH:" in *":$HOME/.cargo/bin:"*) ;; *) export PATH="$HOME/.cargo/bin:$PATH" ;; esac
 export LLVM_SYS_180_PREFIX=/usr/lib/llvm-18
 EOF
@@ -85,20 +85,20 @@ init_submodules() {
 
 # The binary-instrumentation tests skip without e9tool, so build it.
 build_e9patch() {
-  local dir="$repo_root/rsched/binary-instrumentation/e9patch"
+  local dir="$repo_root/psched/binary-instrumentation/e9patch"
   [ -x "$dir/e9tool" ] || (cd "$dir" && CC=gcc CXX=g++ ./build.sh >/dev/null)
 }
 
 warm_cargo() {
   export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
   export LLVM_SYS_180_PREFIX=/usr/lib/llvm-18
-  cd "$repo_root/rsched"
+  cd "$repo_root/psched"
   cargo fetch --locked
   # Precompile what `cargo xtask test source` builds so agents start warm.
   cargo build --locked -p xtask
-  cargo test --locked --no-run -p rsched-llvm-pass
-  cargo test --locked --no-run -p rsched --tests
-  cargo test --locked --no-run -p rsched --tests --features coro
+  cargo test --locked --no-run -p psched-llvm-pass
+  cargo test --locked --no-run -p psched --tests
+  cargo test --locked --no-run -p psched --tests --features coro
 }
 
 step "apt packages" install_apt_packages
