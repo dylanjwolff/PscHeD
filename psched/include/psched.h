@@ -46,6 +46,15 @@ int  psched_pthread_create(pthread_t *, const pthread_attr_t *,
 int  psched_pthread_join(pthread_t, void **);
 void psched_pthread_exit(void *) __attribute__((noreturn));
 
+/* Init functions: psched learns from their attributes which objects are
+   process-shared, and which clock a condition variable uses. */
+int  psched_pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *);
+int  psched_pthread_mutex_destroy(pthread_mutex_t *);
+int  psched_pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *);
+int  psched_pthread_rwlock_init(pthread_rwlock_t *, const pthread_rwlockattr_t *);
+int  psched_sem_init(sem_t *, int, unsigned int);
+sem_t *psched_sem_open(const char *, int, ...);
+
 int  psched_pthread_mutex_lock(pthread_mutex_t *);
 int  psched_pthread_mutex_trylock(pthread_mutex_t *);
 int  psched_pthread_mutex_unlock(pthread_mutex_t *);
@@ -169,6 +178,12 @@ int psched_dup3(int, int, int);
 #define pthread_create          psched_pthread_create
 #define pthread_join            psched_pthread_join
 #define pthread_exit            psched_pthread_exit
+#define pthread_mutex_init      psched_pthread_mutex_init
+#define pthread_mutex_destroy   psched_pthread_mutex_destroy
+#define pthread_cond_init       psched_pthread_cond_init
+#define pthread_rwlock_init     psched_pthread_rwlock_init
+#define sem_init                psched_sem_init
+#define sem_open                psched_sem_open
 #define pthread_mutex_lock      psched_pthread_mutex_lock
 #define pthread_mutex_trylock   psched_pthread_mutex_trylock
 #define pthread_mutex_unlock    psched_pthread_mutex_unlock

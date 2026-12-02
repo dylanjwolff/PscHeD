@@ -1027,6 +1027,12 @@ struct ProcessShared {
     /// could run; cleared when a task takes a kernel lock or starts to wait
     /// for one. Seeing it set again with no task able to run is a deadlock.
     lock_retried: u8,
+    /// Set once any process initializes a process-shared mutex, condition
+    /// variable, rwlock, or semaphore (see `pshared`); never cleared.
+    pshared_initialized: std::sync::atomic::AtomicBool,
+    /// Counts signals and broadcasts on process-shared condition variables;
+    /// their waiters wait for it to change (see `pshared`).
+    cond_generation: std::sync::atomic::AtomicU32,
     /// Processes that handed over the schedule as they exited, which may
     /// not have died yet, with their parents; see [`reap_handed_off`].
     handed_off: [HandedOff; MAX_PROCESSES * 2],
@@ -1036,6 +1042,30 @@ struct ProcessShared {
 
 pub(crate) unsafe fn shared_dfs_state() -> *mut SharedDfsState {
     addr_of_mut!((*process_shared_ptr()).dfs)
+}
+
+/// psched's state shared by every process of the execution.
+fn process_shared() -> &'static ProcessShared {
+    // SAFETY: the state is mapped once and stays mapped for the life of the
+    // process. Callers here only touch its atomic fields through this.
+    unsafe { &*process_shared_ptr() }
+}
+
+/// Records that some process initialized a process-shared object.
+pub(crate) fn note_process_shared() {
+    process_shared()
+        .pshared_initialized
+        .store(true, Ordering::Relaxed);
+}
+
+/// Whether any process initialized a process-shared object.
+pub(crate) fn process_shared_initialized() -> bool {
+    process_shared().pshared_initialized.load(Ordering::Relaxed)
+}
+
+/// The wakeup counter of process-shared condition variables.
+pub(crate) fn cond_generation() -> &'static std::sync::atomic::AtomicU32 {
+    &process_shared().cond_generation
 }
 
 pub(crate) unsafe fn shared_env() -> *mut crate::virt::SharedEnv {
@@ -1958,38 +1988,10 @@ pub(crate) unsafe fn retry_lock_waiters() -> bool {
         if io_blocked {
             return false;
         }
-        let msg = format!(
+        fail_execution(&format!(
             "psched: deadlock: no task can run and tasks {waiting:?} wait for kernel locks \
              that no task releases\n"
-        );
-        crate::seccomp::raw_syscall6(
-            libc::SYS_write,
-            libc::STDERR_FILENO.into(),
-            msg.as_ptr() as libc::c_long,
-            msg.len() as libc::c_long,
-            0,
-            0,
-            0,
-        );
-        // The other processes are parked waiting for a turn that never
-        // comes, so they end too.
-        let current = PROCESS_SLOT.load(Ordering::Acquire);
-        for slot in (0..MAX_PROCESSES).filter(|&slot| slot as i32 != current) {
-            let target = (*ps).slots[slot].pid;
-            if (*ps).slots[slot].active != 0 && target > 0 {
-                crate::seccomp::raw_syscall6(
-                    libc::SYS_kill,
-                    target.into(),
-                    libc::SIGKILL.into(),
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-            }
-        }
-        crate::seccomp::raw_syscall6(libc::SYS_exit_group, 101, 0, 0, 0, 0, 0);
-        unreachable!();
+        ));
     }
     (*ps).lock_retried = 1;
     process_log(format_args!(
@@ -2012,6 +2014,47 @@ pub(crate) unsafe fn retry_lock_waiters() -> bool {
     crate::psched_glock();
     wake_lock_waiters();
     true
+}
+
+/// Reports `msg` and ends the execution: every scheduled process, which
+/// would otherwise wait for a turn that never comes, and then this one with
+/// status 101.
+pub(crate) fn fail_execution(msg: &str) -> ! {
+    // SAFETY: raw syscalls with valid arguments, and reads of the process
+    // slots, which stay mapped for the life of the process.
+    unsafe { fail_execution_raw(msg) }
+}
+
+unsafe fn fail_execution_raw(msg: &str) -> ! {
+    crate::seccomp::raw_syscall6(
+        libc::SYS_write,
+        libc::STDERR_FILENO.into(),
+        msg.as_ptr() as libc::c_long,
+        msg.len() as libc::c_long,
+        0,
+        0,
+        0,
+    );
+    let ps = PROCESS_SHARED.load(Ordering::Acquire);
+    if !ps.is_null() {
+        let current = PROCESS_SLOT.load(Ordering::Acquire);
+        for slot in (0..MAX_PROCESSES).filter(|&slot| slot as i32 != current) {
+            let target = (*ps).slots[slot].pid;
+            if (*ps).slots[slot].active != 0 && target > 0 {
+                crate::seccomp::raw_syscall6(
+                    libc::SYS_kill,
+                    target.into(),
+                    libc::SIGKILL.into(),
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    crate::seccomp::raw_syscall6(libc::SYS_exit_group, 101, 0, 0, 0, 0, 0);
+    unreachable!();
 }
 
 pub(crate) unsafe fn deactivate_current_domain_tasks() {

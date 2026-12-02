@@ -92,12 +92,19 @@ static int run_once(void) {
     return 0;
 }
 
-#elif defined(CASE_SYNC_COND_TIMEDWAIT)
+#elif defined(CASE_SYNC_COND_TIMEDWAIT) || defined(CASE_SYNC_COND_TIMEDWAIT_MONOTONIC)
 
 /* A signal may arrive before the deadline or not at all; either way the
-   waiter returns holding the mutex, with ETIMEDOUT only after the deadline. */
+   waiter returns holding the mutex, with ETIMEDOUT only after the deadline.
+   The monotonic variant measures the deadline on the clock set with
+   pthread_condattr_setclock. */
+#ifdef CASE_SYNC_COND_TIMEDWAIT_MONOTONIC
+#define COND_CLOCK CLOCK_MONOTONIC
+#else
+#define COND_CLOCK CLOCK_REALTIME
+#endif
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t cond;
 static int ready;
 
 static void *signaler(void *arg) {
@@ -111,15 +118,19 @@ static void *signaler(void *arg) {
 
 static int run_once(void) {
     ready = 0;
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, COND_CLOCK);
+    pthread_cond_init(&cond, &attr);
     pthread_t t;
     pthread_create(&t, 0, signaler, 0);
     pthread_mutex_lock(&mutex);
-    double start = now(CLOCK_REALTIME);
-    struct timespec deadline = in_ms(CLOCK_REALTIME, 20);
+    double start = now(COND_CLOCK);
+    struct timespec deadline = in_ms(COND_CLOCK, 20);
     int r = 0;
     while (!ready && r == 0)
         r = pthread_cond_timedwait(&cond, &mutex, &deadline);
-    if (r == ETIMEDOUT && now(CLOCK_REALTIME) - start < 0.019)
+    if (r == ETIMEDOUT && now(COND_CLOCK) - start < 0.019)
         return fail("pthread_cond_timedwait timed out early");
     if (r != 0 && r != ETIMEDOUT)
         return fail("pthread_cond_timedwait failed");

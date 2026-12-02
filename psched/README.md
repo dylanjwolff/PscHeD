@@ -216,9 +216,32 @@ their CPU, and randomness from deterministic models, and run without address-spa
   `PSCHED_SECCOMP=1`, the raw syscall, returns bytes from a generator seeded
   by `RANDOM_SEED`. Reads of `/dev/urandom` are not modeled.
 
-Semaphores must be shared within one process. Process-shared rwlocks and
 `pthread_once` routines that unwind are not modeled; a routine that throws
-aborts the process.
+aborts the process. Process-shared barriers are not modeled either.
+
+Process-shared mutexes, condition variables, rwlocks, and semaphores
+(`PTHREAD_PROCESS_SHARED`, `sem_init` with a nonzero `pshared`, and every
+`sem_open` semaphore) are passed through to libc: the real object, in
+memory the processes share, keeps their state instead of psched's
+per-process model. Each operation is a scheduling point and then runs in
+its non-blocking form (`trylock`, `sem_trywait`); a task that would block
+waits like a task waiting for a kernel lock (see Kernel locks below), and
+every unlock, post, or condition signal wakes all such waiters to try
+again. A process-shared condition variable waits for a wakeup counter in
+psched's shared state, so `pthread_cond_signal` wakes every waiter: a
+spurious wakeup POSIX allows.
+
+psched learns which objects are process-shared, and which clock a
+condition variable uses, from `pthread_mutex_init`, `pthread_cond_init`,
+`pthread_rwlock_init`, `sem_init`, and `sem_open`, through the public
+attribute getters; it never reads libc's object layouts. A forked child
+inherits what its parent learned. An object no init call registered, such
+as one set up with `PTHREAD_MUTEX_INITIALIZER`, is private. Once some
+process has initialized a process-shared object, psched checks each such
+unknown object once against `/proc/self/maps`: one in a shared mapping was
+initialized where psched could not see it, such as in another process
+after the fork, or copied there, which POSIX leaves undefined. psched then
+reports it and ends the execution with status 101.
 
 ## File and socket I/O
 
@@ -269,7 +292,8 @@ and so are the `semctl` commands that change or remove a semaphore
 `F_SETLK`, `LOCK_NB`, or `IPC_NOWAIT` on every operation. When that reports
 it would block, the task blocks until some task releases a kernel lock: an
 unlock, a semaphore operation that changes a value, one of those `semctl`
-commands, any `close`, or a process exit. psched does not track which lock
+commands, any `close`, a process exit, or a release of a process-shared
+pthread object or semaphore. psched does not track which lock
 each release frees, so every release makes every lock waiter runnable. A
 waiter whose lock is still held blocks again without adding a scheduling
 point.
