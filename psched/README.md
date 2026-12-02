@@ -166,7 +166,11 @@ psched blocks signals in a thread while it parks it, so a signal runs only
 once the thread holds the turn and returns to the program. The sender wakes
 the target's tasks blocked on I/O or in a sleep; the woken task runs the
 handler and its call fails with EINTR, or restarts under SA_RESTART (`poll`,
-`epoll_wait`, and sleeps never restart). A signal whose default action ends
+`epoll_wait`, and sleeps never restart). A signal a process sends itself
+runs in the sender unless the sender blocks it; then it wakes the process's
+other tasks the same way, and one that does not block it runs the handler.
+Under the coro provider a process's tasks share one kernel thread, and so
+one signal mask. A signal whose default action ends
 the process hands the schedule on first. Signals do not interrupt mutex,
 semaphore, or condition variable waits, stop signals are not modeled, and
 kernel-generated signals such as SIGCHLD arrive whenever the kernel sends

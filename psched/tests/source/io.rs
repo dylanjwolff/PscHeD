@@ -233,6 +233,16 @@ fn pthread_kill_interrupts_a_blocked_read_in_its_target() {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "coro",
+    ignore = "coro tasks share one signal mask, so the sender's mask blocks the reader"
+)]
+fn signal_a_thread_sends_its_own_process_interrupts_a_blocked_read() {
+    let stdout = run_case("CASE_IO_SELF_KILL_INTERRUPTS_READ", &[]);
+    assert!(stdout.contains("traces=1: S"), "{stdout}");
+}
+
+#[test]
 fn the_earliest_deadline_expires_first() {
     let stdout = run_case("CASE_IO_EARLIEST_DEADLINE_FIRST", &[]);
     assert!(stdout.contains("traces=1: R"), "{stdout}");

@@ -937,6 +937,56 @@ static int run_once(void) {
     return bad || worker_result != 0;
 }
 
+#elif defined(CASE_IO_SELF_KILL_INTERRUPTS_READ)
+
+/* The main thread reads a pipe nobody writes. A worker that blocks
+   SIGTERM sends it to its own process with kill, as Apache's event MPM
+   listener does to stop its child gracefully, so the kernel hands it to
+   the main thread. The handler has no SA_RESTART, so the read fails with
+   EINTR ("S"). Left blocked, main would wait for a write that never
+   comes. */
+#define EXPECTED_TRACES 1
+static int self_kill_pipe[2];
+static volatile sig_atomic_t got_term;
+
+static void on_term(int sig) {
+    (void)sig;
+    got_term = 1;
+}
+
+static void *self_killer(void *arg) {
+    (void)arg;
+    sigset_t term;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &term, 0);
+    return (void *)(long)(kill(getpid(), SIGTERM) != 0);
+}
+
+static int run_once(void) {
+    if (pipe(self_kill_pipe) != 0)
+        return fail("pipe");
+    got_term = 0;
+    struct sigaction sa = {.sa_handler = on_term};
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGTERM, &sa, 0) != 0)
+        return fail("sigaction");
+    pthread_t killer;
+    if (pthread_create(&killer, 0, self_killer, 0) != 0)
+        return fail("pthread_create");
+    char c;
+    ssize_t r = read(self_kill_pipe[0], &c, 1);
+    int ok = r < 0 && errno == EINTR && got_term;
+    if (ok)
+        mark('S');
+    void *killer_result;
+    pthread_join(killer, &killer_result);
+    close(self_kill_pipe[0]);
+    close(self_kill_pipe[1]);
+    signal(SIGTERM, SIG_DFL);
+    return !ok || killer_result != 0;
+}
+
 #else
 #error "define one CASE_IO_* variant"
 #endif

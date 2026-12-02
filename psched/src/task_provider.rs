@@ -153,18 +153,17 @@ impl TaskHandle {
     }
 }
 
-/// The scheduled processes, other than the caller's, that `kill(pid, ...)`
+/// The scheduled processes, the caller's included, that `kill(pid, ...)`
 /// signals, as (slot, pid) pairs.
 pub(crate) unsafe fn kill_targets(pid: libc::pid_t) -> Vec<(i32, libc::pid_t)> {
     let ps = PROCESS_SHARED.load(Ordering::Acquire);
     if ps.is_null() {
         return Vec::new();
     }
-    let current = PROCESS_SLOT.load(Ordering::Acquire);
     let getpgid = |pid: libc::c_long| crate::seccomp::raw_syscall6(libc::SYS_getpgid, pid, 0, 0, 0, 0, 0);
     let own_group = getpgid(0);
     (0..MAX_PROCESSES)
-        .filter(|&slot| slot as i32 != current && (*ps).slots[slot].active != 0)
+        .filter(|&slot| (*ps).slots[slot].active != 0)
         .map(|slot| (slot as i32, (*ps).slots[slot].pid))
         .filter(|&(_, target)| {
             target > 0
