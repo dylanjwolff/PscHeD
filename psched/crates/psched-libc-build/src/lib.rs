@@ -990,8 +990,9 @@ const NO_ASLR: &str = "no_aslr=\n\
      fi\n";
 
 /// Writes the launcher. It passes the preload to the bundled loader instead
-/// of exporting LD_PRELOAD, so programs the application starts, such as
-/// `/bin/sh` from `system`, load with the host libc as usual.
+/// of exporting LD_PRELOAD; a program the application executes joins the
+/// schedule because psched runs it through the launcher again, which it
+/// finds in PSCHED_RUNNER (see src/exec.rs).
 fn write_glibc_runner(path: &Path) -> Result<()> {
     fs::write(
         path,
@@ -1001,6 +1002,8 @@ fn write_glibc_runner(path: &Path) -> Result<()> {
         .to_owned()
             + NO_ASLR
             + "root=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
+         PSCHED_RUNNER=\"$root/run\"\n\
+         export PSCHED_RUNNER\n\
          library_path=\"$root/lib\"\n\
          if [ -n \"${PSCHED_EXTRA_LIBRARY_PATH:-}\" ]; then\n\
            library_path=\"$PSCHED_EXTRA_LIBRARY_PATH:$library_path\"\n\
@@ -1019,6 +1022,10 @@ fn write_glibc_runner(path: &Path) -> Result<()> {
     executable(path)
 }
 
+/// Writes the musl launcher, which, like the glibc one, passes the preload
+/// to the bundled loader rather than exporting LD_PRELOAD: a host program
+/// the application executes outside the schedule would otherwise load the
+/// instrumented musl.
 fn write_musl_runner(path: &Path) -> Result<()> {
     fs::write(
         path,
@@ -1028,8 +1035,10 @@ fn write_musl_runner(path: &Path) -> Result<()> {
         .to_owned()
             + NO_ASLR
             + "root=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
-         exec $no_aslr env LD_PRELOAD=\"$root/lib/libc.so\" \
-           \"$root/ld-musl-x86_64.so.1\" --library-path \"$root/lib\" \"$@\"\n",
+         PSCHED_RUNNER=\"$root/run\"\n\
+         export PSCHED_RUNNER\n\
+         exec $no_aslr \"$root/ld-musl-x86_64.so.1\" --preload \"$root/lib/libc.so\" \
+           --library-path \"$root/lib\" \"$@\"\n",
     )?;
     executable(path)
 }

@@ -997,6 +997,23 @@ unsafe fn record_handed_off(ps: *mut ProcessShared) {
     entries[free] = entry;
 }
 
+/// Whether the caller is the process its psched slot belongs to. A child
+/// that libc clones with CLONE_VM, such as posix_spawn's, shares the
+/// slot's memory but is not that process.
+pub(crate) fn in_own_slot() -> bool {
+    let slot = PROCESS_SLOT.load(Ordering::Acquire);
+    let ps = PROCESS_SHARED.load(Ordering::Acquire);
+    if slot < 0 || ps.is_null() {
+        return false;
+    }
+    // SAFETY: the shared state stays mapped for the life of the process,
+    // and getpid takes no arguments.
+    unsafe {
+        let pid = crate::seccomp::raw_syscall6(libc::SYS_getpid, 0, 0, 0, 0, 0, 0);
+        (*ps).slots[slot as usize].pid as libc::c_long == pid
+    }
+}
+
 /// Before the caller asks the kernel whether a child changed state with
 /// `waitpid(pid, ...)`: waits until each matching child that handed over
 /// the schedule as it exited has died, so whether the child is reported
@@ -1239,6 +1256,30 @@ unsafe fn envp_with_psched_vars(
             owned.push(
                 CString::new(format!("{key}={value}")).expect("psched env value contains nul"),
             );
+        }
+    }
+    // A program started with an environment of its own, such as a CGI
+    // script, still needs psched's settings and seed to join the schedule.
+    let given: Vec<&[u8]> = ptrs
+        .iter()
+        .map(|&p| {
+            let bytes = CStr::from_ptr(p).to_bytes();
+            bytes.split(|&b| b == b'=').next().unwrap_or(bytes)
+        })
+        .collect();
+    for (key, value) in std::env::vars_os() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = key.as_bytes();
+        let carried = (name.starts_with(b"PSCHED_") || name == b"RANDOM_SEED")
+            && !psched_prefixes
+                .iter()
+                .any(|prefix| prefix.starts_with(name))
+            && !given.contains(&name);
+        if carried {
+            let mut entry = name.to_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(value.as_bytes());
+            owned.push(CString::new(entry).expect("psched env value contains nul"));
         }
     }
     ptrs.extend(owned.iter().map(|s| s.as_ptr()));
@@ -1550,7 +1591,7 @@ impl ProcessTaskProvider {
         process_log(format_args!("pid {} child resumed", libc::getpid()));
     }
 
-    unsafe fn process_exit_impl(next: Option<TaskChoice>) {
+    unsafe fn process_exit_impl(next: Option<TaskChoice>, exiting: bool) {
         let current = PROCESS_SLOT.swap(-1, Ordering::AcqRel);
         if current < 0 {
             return;
@@ -1561,7 +1602,11 @@ impl ProcessTaskProvider {
         }
         (*ps).slots[current as usize].active = 0;
         deactivate_process_tasks(ps, current);
-        record_handed_off(ps);
+        // A process that leaves to run an unscheduled program dies whenever
+        // that program ends; its parent waits for it as for any descriptor.
+        if exiting {
+            record_handed_off(ps);
+        }
         process_log(format_args!(
             "pid {} exit slot {}, next slot {} thread {:#x}",
             libc::getpid(),
@@ -1778,17 +1823,11 @@ impl ProcessTaskProvider {
         self.after_fork_child_impl();
     }
 
-    pub(crate) unsafe fn process_exit(&mut self, next: Option<TaskChoice>) {
-        Self::process_exit_impl(next);
-    }
-
-    pub(crate) unsafe fn execv(
-        &mut self,
-        path: *const libc::c_char,
-        argv: *const *const libc::c_char,
-    ) -> libc::c_int {
-        self.prepare_exec();
-        crate::with_internal_depth(|| libc::execv(path, argv))
+    /// Hands the schedule to `next` for good as this process exits or, when
+    /// `exiting` is false, as it executes a program that runs outside the
+    /// schedule.
+    pub(crate) unsafe fn process_exit(&mut self, next: Option<TaskChoice>, exiting: bool) {
+        Self::process_exit_impl(next, exiting);
     }
 
     pub(crate) unsafe fn execve(
@@ -2066,7 +2105,7 @@ pub(crate) unsafe fn deactivate_current_domain_tasks() {
 }
 
 pub(crate) unsafe fn exit_current_domain(next: Option<TaskChoice>) {
-    ProcessTaskProvider::process_exit_impl(next);
+    ProcessTaskProvider::process_exit_impl(next, true);
 }
 
 pub(crate) fn default_task_provider() -> ProcessTaskProvider {

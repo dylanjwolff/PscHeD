@@ -1291,6 +1291,13 @@ const MUSL_REWRITES: &[LibcRewrite] = &[
         diverges: false,
     },
     LibcRewrite {
+        implementation: "execve",
+        public: "execve",
+        real: "__psched_real_execve",
+        psched: "psched_execve",
+        diverges: false,
+    },
+    LibcRewrite {
         implementation: "pthread_cond_init",
         public: "pthread_cond_init",
         real: "__psched_real_pthread_cond_init",

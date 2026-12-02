@@ -82,9 +82,11 @@ The launcher selects the bundled dynamic loader and preloads the instrumented
 libc. Applications retain the libc pthread ABI and normal libc thread-local
 storage setup. Thread creation is intercepted at libc's clone boundary.
 The preload goes to the loader's `--preload` option rather than
-`LD_PRELOAD`, so programs the application executes, such as `/bin/sh` from
-`system()`, run uninstrumented with the host libc. Forks without `exec` stay
-instrumented and scheduled.
+`LD_PRELOAD`. The runner exports its own path as `PSCHED_RUNNER`, and a
+scheduled process that executes a program runs it through the runner when
+the runner's loader can load it (see Processes). `system()` and
+`posix_spawn` start their programs uninstrumented with the host libc.
+Forks without `exec` stay instrumented and scheduled.
 
 The instrumented libc covers synchronization operations implemented by libc.
 To make application atomic instructions into scheduling points as well,
@@ -329,11 +331,17 @@ mode reaches `fork` differently:
   `syscall()` routes `SYS_fork` and process-style `SYS_clone`.
 - Instrumented libc: the glibc and musl `fork` and `_exit` functions are
   wrapped, and libc's clone boundary routes process-style clones. `execve`
-  is not wrapped, so a program the application executes leaves psched; the
-  bundled libc exports `psched_execve`, which keeps the process in its
-  psched slot across the exec. Call it on the runner to start another
-  instrumented program as part of the same execution, such as a driver
-  that runs a server and its client as one process tree.
+  is wrapped too, and every exec function reaches it. A process keeps its
+  psched slot across the exec, and the program joins the schedule in its
+  place: a dynamically linked program whose ELF interpreter the runner's
+  directory holds, or a `#!` script whose interpreter qualifies, runs
+  through `PSCHED_RUNNER`, such as `/bin/sh` that mod_cgi runs. Any other
+  program, such as a static binary, runs outside the schedule: the process
+  hands the schedule on as if it exited, and its parent waits for it like
+  any descriptor. A clone that shares its parent's memory, such as
+  `posix_spawn`'s child, executes directly. Executing the runner itself
+  starts another instrumented program as part of the same execution, such
+  as a driver that runs a server and its client as one process tree.
 - LLVM pass: `psched-atomics<direct-pthread>` rewrites `fork`, `waitpid`,
   `_exit`, `execv`, `execve`, and `syscall`.
 - Binary instrumentation: a raw `fork` or process-style `clone` instruction

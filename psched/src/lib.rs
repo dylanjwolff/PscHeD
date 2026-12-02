@@ -19,6 +19,7 @@ mod scheduler;
 use scheduler::{Scheduler, SchedulerImpl};
 
 mod event;
+mod exec;
 mod files;
 pub use event::{AccessKind, Event, EventKind};
 
@@ -931,9 +932,22 @@ pub unsafe extern "C" fn psched_after_fork_child() {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_process_exit() {
+    leave_schedule(true);
+}
+
+/// Hands the schedule on for good, as the process exits or, when `exiting`
+/// is false, as it executes a program that runs outside the schedule.
+pub(crate) unsafe fn leave_schedule(exiting: bool) {
     if !INITED.load(Ordering::Acquire) {
-        exit_current_domain(None);
-        return;
+        // A program executed in a scheduled process holds that process's
+        // turn from its start, and may exit before any other call to psched,
+        // as `sh -c 'exit 3'` does: it joins the schedule now so that it
+        // hands the turn on.
+        if std::env::var_os("PSCHED_PROCESS_SLOT").is_none() {
+            exit_current_domain(None);
+            return;
+        }
+        ensure_init();
     }
 
     psched_glock();
@@ -949,7 +963,7 @@ pub unsafe extern "C" fn psched_process_exit() {
     // The exit also drops the process's kernel locks.
     task_provider::wake_lock_waiters();
     let next = st().choose_task(0 as PthreadT, false);
-    st().task_provider.process_exit(next);
+    st().task_provider.process_exit(next, exiting);
     psched_gunlock();
 }
 
@@ -1191,7 +1205,7 @@ pub unsafe extern "C" fn psched_execv(
     argv: *const *const libc::c_char,
 ) -> libc::c_int {
     ensure_init();
-    st().task_provider.execv(path, argv)
+    exec::execv(path, argv)
 }
 
 #[unsafe(no_mangle)]
@@ -1201,7 +1215,7 @@ pub unsafe extern "C" fn psched_execve(
     envp: *const *const libc::c_char,
 ) -> libc::c_int {
     ensure_init();
-    st().task_provider.execve(path, argv, envp)
+    exec::execve(path, argv, envp)
 }
 
 #[unsafe(no_mangle)]
