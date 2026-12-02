@@ -559,20 +559,42 @@ static int run_once(void) {
 
 #elif defined(CASE_IO_FCNTL_LOCK_PROCESSES) || defined(CASE_IO_LOCKF_PROCESSES) ||           \
     defined(CASE_IO_RAW_LOCKF_PROCESSES) || defined(CASE_IO_FLOCK_PROCESSES) ||                 \
-    defined(CASE_IO_SEMOP_PROCESSES)
+    defined(CASE_IO_SEMOP_PROCESSES) || defined(CASE_IO_PSHARED_MUTEX_PROCESSES) ||           \
+    defined(CASE_IO_PSHARED_RWLOCK_PROCESSES) || defined(CASE_IO_PSHARED_SEM_PROCESSES) ||      \
+    defined(CASE_IO_NAMED_SEM_PROCESSES)
 
-/* A parent and a forked child each take the same kernel lock, yield while
-   holding it, and release it, as Apache's processes serialize accept with
-   `Mutex fcntl`, `flock`, or `sysvsem`. Whoever loses the race blocks in
-   the kernel: modeled as a task waiting for the lock, it lets the holder
+/* A parent and a forked child each take the same lock, yield while holding
+   it, and release it, as Apache's processes serialize accept with `Mutex
+   fcntl`, `flock`, `sysvsem`, `pthread`, or `posixsem`. Whoever loses the
+   race blocks: modeled as a task waiting for the lock, it lets the holder
    run and release it. The trace records who took the lock first ("P" or
    "C"); a shared flag checks that both never hold it at once. */
+#include <semaphore.h>
 #include <sys/file.h>
 #include <sys/sem.h>
 #define EXPECTED_TRACES 2
 static volatile int *inside;
 static char lock_path[] = "/tmp/psched-lock-XXXXXX";
 static int sem_id;
+/* Process-shared pthread objects, in memory the processes share. */
+static struct {
+    pthread_mutex_t mutex;
+    pthread_rwlock_t rwlock;
+    sem_t sem;
+} *shared_sync;
+static sem_t *named_sem;
+static char named_sem_name[32];
+static void setup_shared_sync(void) {
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(&shared_sync->mutex, &ma);
+    pthread_rwlockattr_t ra;
+    pthread_rwlockattr_init(&ra);
+    pthread_rwlockattr_setpshared(&ra, PTHREAD_PROCESS_SHARED);
+    pthread_rwlock_init(&shared_sync->rwlock, &ra);
+    sem_init(&shared_sync->sem, 1, 1);
+}
 
 #if defined(CASE_IO_FCNTL_LOCK_PROCESSES)
 static int lock_fd;
@@ -599,6 +621,22 @@ static int lock_fd;
 static int open_lock(void) { return (lock_fd = open(lock_path, O_RDWR)) < 0; }
 static int take(void) { return flock(lock_fd, LOCK_EX); }
 static int give(void) { return flock(lock_fd, LOCK_UN); }
+#elif defined(CASE_IO_PSHARED_MUTEX_PROCESSES)
+static int open_lock(void) { return 0; }
+static int take(void) { return pthread_mutex_lock(&shared_sync->mutex); }
+static int give(void) { return pthread_mutex_unlock(&shared_sync->mutex); }
+#elif defined(CASE_IO_PSHARED_RWLOCK_PROCESSES)
+static int open_lock(void) { return 0; }
+static int take(void) { return pthread_rwlock_wrlock(&shared_sync->rwlock); }
+static int give(void) { return pthread_rwlock_unlock(&shared_sync->rwlock); }
+#elif defined(CASE_IO_PSHARED_SEM_PROCESSES)
+static int open_lock(void) { return 0; }
+static int take(void) { return sem_wait(&shared_sync->sem); }
+static int give(void) { return sem_post(&shared_sync->sem); }
+#elif defined(CASE_IO_NAMED_SEM_PROCESSES)
+static int open_lock(void) { return 0; }
+static int take(void) { return sem_wait(named_sem); }
+static int give(void) { return sem_post(named_sem); }
 #else
 static int open_lock(void) { return 0; }
 static int sem_add(short n) {
@@ -633,6 +671,18 @@ static int run_once(void) {
     sem_id = semget(IPC_PRIVATE, 1, 0600);
     if (sem_id < 0 || semctl(sem_id, 0, SETVAL, 1) != 0)
         return fail("semget");
+    shared_sync = mmap(0, sizeof *shared_sync, PROT_READ | PROT_WRITE,
+                       MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+    if (shared_sync == MAP_FAILED)
+        return fail("mmap");
+    setup_shared_sync();
+    /* Every variant of this case creates the semaphore, and tests run in
+       parallel, so the name is per process. */
+    snprintf(named_sem_name, sizeof named_sem_name, "/psched-io-sem-%d", (int)getpid());
+    sem_unlink(named_sem_name);
+    named_sem = sem_open(named_sem_name, O_CREAT | O_EXCL, 0600, 1);
+    if (named_sem == SEM_FAILED)
+        return fail("sem_open");
     pid_t child = fork();
     if (child < 0)
         return fail("fork");
@@ -650,8 +700,101 @@ static int run_once(void) {
             return fail("waitpid");
     unlink(lock_path);
     semctl(sem_id, 0, IPC_RMID);
+    sem_close(named_sem);
+    sem_unlink(named_sem_name);
+    munmap(shared_sync, sizeof *shared_sync);
     munmap((void *)inside, sizeof *inside);
     return bad || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
+#elif defined(CASE_IO_PSHARED_COND_PROCESSES)
+
+/* A forked child waits on a process-shared condition variable until the
+   parent sets a flag under the process-shared mutex and signals. The child
+   either waits first ("W") or finds the flag already set; the parent marks
+   "P" and the child "C" once it sees the flag. A wait that only its own
+   process can end would leave the child blocked for good. */
+#define EXPECTED_TRACES 2
+static struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int ready;
+} *cv;
+
+static int run_once(void) {
+    cv = mmap(0, sizeof *cv, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+    if (cv == MAP_FAILED)
+        return fail("mmap");
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(&cv->mutex, &ma);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+    pthread_cond_init(&cv->cond, &ca);
+    cv->ready = 0;
+    pid_t child = fork();
+    if (child < 0)
+        return fail("fork");
+    if (child == 0) {
+        pthread_mutex_lock(&cv->mutex);
+        if (!cv->ready)
+            mark('W');
+        while (!cv->ready)
+            pthread_cond_wait(&cv->cond, &cv->mutex);
+        mark('C');
+        pthread_mutex_unlock(&cv->mutex);
+#ifdef PSCHED
+        psched_process_exit();
+#endif
+        _exit(0);
+    }
+    pthread_mutex_lock(&cv->mutex);
+    cv->ready = 1;
+    mark('P');
+    pthread_cond_signal(&cv->cond);
+    pthread_mutex_unlock(&cv->mutex);
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR)
+            return fail("waitpid");
+    munmap(cv, sizeof *cv);
+    return !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
+#elif defined(CASE_IO_PSHARED_INIT_AFTER_FORK)
+
+/* A forked child initializes a process-shared mutex in memory it shares
+   with the parent and exits; then the parent locks it. psched never saw
+   the parent initialize it, so it cannot model the mutex and must stop the
+   execution instead of treating it as private. The lock never returns. */
+#define EXPECTED_TRACES 1
+static int run_once(void) {
+    pthread_mutex_t *m = mmap(0, sizeof *m, PROT_READ | PROT_WRITE,
+                              MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+    if (m == MAP_FAILED)
+        return fail("mmap");
+    pid_t child = fork();
+    if (child < 0)
+        return fail("fork");
+    if (child == 0) {
+        pthread_mutexattr_t ma;
+        pthread_mutexattr_init(&ma);
+        pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+        pthread_mutex_init(m, &ma);
+#ifdef PSCHED
+        psched_process_exit();
+#endif
+        _exit(0);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR)
+            return fail("waitpid");
+    pthread_mutex_lock(m);
+    fprintf(stderr, "locked a mutex psched could not model\n");
+    return 1;
 }
 
 #elif defined(CASE_IO_EXITED_CHILD_IS_REAPABLE)

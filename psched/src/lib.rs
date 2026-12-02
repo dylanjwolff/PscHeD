@@ -25,6 +25,7 @@ pub use event::{AccessKind, Event, EventKind};
 mod fuzzing;
 mod io;
 mod locks;
+mod pshared;
 mod seccomp;
 mod signals;
 mod sync;
@@ -142,6 +143,9 @@ struct State {
     rwlocks: HashMap<usize, sync::SRwLock>,
     /// pthread_once controls being initialized, with the tasks waiting.
     once_running: HashMap<usize, Vec<PthreadT>>,
+    /// What init calls said about synchronization objects; a forked child
+    /// keeps it.
+    inits: pshared::Inits,
     /// Blocked tasks whose wait has a deadline.
     timed_waits: Vec<sync::TimedWait>,
     /// A child thread created but not yet processed at a scheduling point.
@@ -172,6 +176,7 @@ impl State {
             sem_waiters: HashMap::new(),
             rwlocks: HashMap::new(),
             once_running: HashMap::new(),
+            inits: pshared::Inits::default(),
             timed_waits: Vec::new(),
             pending_child: None,
             #[cfg(all(feature = "instrumented-libc", feature = "coro"))]
@@ -579,6 +584,7 @@ pub unsafe extern "C" fn psched_note_pthread_mutex_init(
         st().recursive_mutexes.remove(&key);
     }
     psched_gunlock();
+    pshared::note_mutex_init(lock, attr);
 }
 
 #[unsafe(no_mangle)]
@@ -589,6 +595,7 @@ pub unsafe extern "C" fn psched_note_pthread_mutex_destroy(lock: *mut MutexT) {
     st().recursive_mutexes.remove(&key);
     st().mutexes.remove(&key);
     psched_gunlock();
+    pshared::forget(lock.cast());
 }
 
 #[unsafe(no_mangle)]
@@ -882,9 +889,13 @@ extern "C" fn process_atexit() {
 }
 
 pub(crate) unsafe fn reset_local_state_after_fork() {
-    STATE = None;
+    // The child's objects are the parent's, as initialized.
+    let inits = (*addr_of_mut!(STATE)).take().map(|state| state.inits);
     INITED.store(false, Ordering::SeqCst);
     psched_init();
+    if let Some(inits) = inits {
+        st().inits = inits;
+    }
 }
 
 #[cfg(feature = "tsan")]
@@ -1498,7 +1509,7 @@ fn is_in_psched() -> bool {
 }
 
 #[inline]
-unsafe fn with_internal_depth<T>(f: impl FnOnce() -> T) -> T {
+fn with_internal_depth<T>(f: impl FnOnce() -> T) -> T {
     depth_enter();
     let r = f();
     depth_exit();
@@ -2120,6 +2131,9 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_pthread_mutex_lock(lock: *mut MutexT) -> libc::c_int {
     ensure_init();
+    if let Some(shared) = pshared::Mutex::get(lock) {
+        return shared.lock(false, return_address());
+    }
     let key = lock as usize;
     psched_glock();
     let caller = my_pt();
@@ -2151,6 +2165,9 @@ pub unsafe extern "C" fn psched_pthread_mutex_lock(lock: *mut MutexT) -> libc::c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_pthread_mutex_trylock(lock: *mut MutexT) -> libc::c_int {
     ensure_init();
+    if let Some(shared) = pshared::Mutex::get(lock) {
+        return shared.lock(true, return_address());
+    }
     let key = lock as usize;
     psched_glock();
     let caller = my_pt();
@@ -2196,6 +2213,9 @@ pub unsafe extern "C" fn psched_pthread_mutex_trylock(lock: *mut MutexT) -> libc
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_pthread_mutex_unlock(lock: *mut MutexT) -> libc::c_int {
     ensure_init();
+    if let Some(shared) = pshared::Mutex::get(lock) {
+        return shared.unlock(return_address());
+    }
     let key = lock as usize;
     psched_glock();
     let caller = my_pt();
@@ -2240,6 +2260,10 @@ pub(crate) unsafe fn cond_wait_impl(
     if !sync::valid_deadline(deadline) {
         return libc::EINVAL;
     }
+    let shared_lock = pshared::Mutex::get(lock);
+    if let Some(shared) = pshared::Cond::get(cond) {
+        return shared.wait(shared_lock, lock as usize, deadline, return_address());
+    }
     let ckey = cond as usize;
     let lkey = lock as usize;
     psched_glock();
@@ -2248,7 +2272,10 @@ pub(crate) unsafe fn cond_wait_impl(
     if !st().will_block(lkey, tid) {
         st().context_switch(caller);
     }
-    let r = st().mutex_unlock(lkey, caller);
+    let r = match shared_lock {
+        Some(shared) => shared.release(st()),
+        None => st().mutex_unlock(lkey, caller),
+    };
     if r != 0 {
         psched_gunlock();
         return r;
@@ -2262,8 +2289,16 @@ pub(crate) unsafe fn cond_wait_impl(
         .push(caller);
     let expired = st().block_on(caller, sync::WaitOn::Cond(ckey), deadline);
 
-    st().mutex_lock(lkey, caller);
-    psched_gunlock();
+    match shared_lock {
+        Some(shared) => {
+            psched_gunlock();
+            shared.relock();
+        }
+        None => {
+            st().mutex_lock(lkey, caller);
+            psched_gunlock();
+        }
+    }
     if expired { libc::ETIMEDOUT } else { 0 }
 }
 
@@ -2272,6 +2307,9 @@ pub(crate) unsafe fn cond_wait_impl(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_pthread_cond_signal(cond: *mut CondT) -> libc::c_int {
     ensure_init();
+    if let Some(shared) = pshared::Cond::get(cond) {
+        return shared.wake("cond_signal", return_address());
+    }
     let key = cond as usize;
     psched_glock();
     let caller = my_pt();
@@ -2296,6 +2334,9 @@ pub unsafe extern "C" fn psched_pthread_cond_signal(cond: *mut CondT) -> libc::c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_pthread_cond_broadcast(cond: *mut CondT) -> libc::c_int {
     ensure_init();
+    if let Some(shared) = pshared::Cond::get(cond) {
+        return shared.wake("cond_broadcast", return_address());
+    }
     let key = cond as usize;
     psched_glock();
     let caller = my_pt();

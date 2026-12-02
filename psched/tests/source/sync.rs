@@ -104,6 +104,11 @@ fn cond_timedwait_wakes_or_expires_after_its_deadline() {
 }
 
 #[test]
+fn cond_timedwait_measures_its_deadline_on_the_condition_clock() {
+    assert!(run_case("CASE_SYNC_COND_TIMEDWAIT_MONOTONIC") > 1);
+}
+
+#[test]
 fn rwlock_writer_excludes_readers() {
     assert!(run_case("CASE_SYNC_RWLOCK") > 1);
 }

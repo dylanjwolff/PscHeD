@@ -174,7 +174,7 @@ unsafe fn raw(nr: c_long, args: &[c_long; 6]) -> c_long {
 
 /// Blocks the calling task until a lock release wakes it, `deadline`
 /// passes, or a signal interrupts it. Returns whether the deadline passed.
-unsafe fn wait_for_release(deadline: Option<Deadline>) -> bool {
+pub(crate) unsafe fn wait_for_release(deadline: Option<Deadline>) -> bool {
     crate::psched_glock();
     let caller = crate::my_pt();
     let task = crate::st().task(caller);

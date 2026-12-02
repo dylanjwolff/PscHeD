@@ -56,6 +56,24 @@ fn run_case_with_stderr(case: &str, env: &[(&str, &str)]) -> (String, String) {
 /// Builds one case of the C file `source` in c-examples and runs it with
 /// `env`, returning its stdout and stderr.
 fn run_source_case(source: &str, case: &str, env: &[(&str, &str)]) -> (String, String) {
+    let output = run_source_case_output(source, case, env);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{case} failed with {} (124 means a schedule hung)\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    (stdout, String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// Builds one case of the C file `source` in c-examples and runs it with
+/// `env`, returning its output whether or not it succeeded.
+fn run_source_case_output(
+    source: &str,
+    case: &str,
+    env: &[(&str, &str)],
+) -> std::process::Output {
     let root = repo_root();
     // Tests run in parallel, so a case run with a different env gets its own
     // binary.
@@ -78,20 +96,12 @@ fn run_source_case(source: &str, case: &str, env: &[(&str, &str)]) -> (String, S
         .unwrap_or_else(|error| panic!("invoke clang for {source}: {error}"));
     assert!(status.success(), "failed to build {case}");
 
-    let output = Command::new("timeout")
+    Command::new("timeout")
         .args(["--kill-after=5s", "30s"])
         .arg(&binary)
         .envs(env.iter().copied())
         .output()
-        .expect("spawn io case");
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        output.status.success(),
-        "{case} failed with {} (124 means a schedule hung)\nstdout:\n{stdout}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr),
-    );
-    (stdout, String::from_utf8_lossy(&output.stderr).into_owned())
+        .expect("spawn io case")
 }
 
 #[test]
@@ -158,6 +168,48 @@ fn processes_contend_for_a_flock_lock() {
 fn processes_contend_for_a_sysv_semaphore() {
     let stdout = run_case("CASE_IO_SEMOP_PROCESSES", &[]);
     assert!(stdout.contains("traces=2"), "{stdout}");
+}
+
+#[test]
+fn processes_contend_for_a_process_shared_mutex() {
+    let stdout = run_case("CASE_IO_PSHARED_MUTEX_PROCESSES", &[]);
+    assert!(stdout.contains("traces=2"), "{stdout}");
+}
+
+#[test]
+fn processes_contend_for_a_process_shared_rwlock() {
+    let stdout = run_case("CASE_IO_PSHARED_RWLOCK_PROCESSES", &[]);
+    assert!(stdout.contains("traces=2"), "{stdout}");
+}
+
+#[test]
+fn processes_contend_for_a_process_shared_semaphore() {
+    let stdout = run_case("CASE_IO_PSHARED_SEM_PROCESSES", &[]);
+    assert!(stdout.contains("traces=2"), "{stdout}");
+}
+
+#[test]
+fn processes_contend_for_a_named_semaphore() {
+    let stdout = run_case("CASE_IO_NAMED_SEM_PROCESSES", &[]);
+    assert!(stdout.contains("traces=2"), "{stdout}");
+}
+
+#[test]
+fn a_process_shared_condition_wakes_a_waiter_in_another_process() {
+    let stdout = run_case("CASE_IO_PSHARED_COND_PROCESSES", &[]);
+    assert!(stdout.contains("traces=2"), "{stdout}");
+    // The child waited first, or found the flag already set.
+    assert!(stdout.contains(" WPC") && stdout.contains(" PC"), "{stdout}");
+}
+
+#[test]
+fn a_process_shared_mutex_initialized_after_fork_stops_the_execution() {
+    // The parent never saw the init, so it cannot tell the mutex is
+    // process-shared; locking it privately would lose mutual exclusion.
+    let output = run_source_case_output("io_cases.c", "CASE_IO_PSHARED_INIT_AFTER_FORK", &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(101), "{stderr}");
+    assert!(stderr.contains("initialized where psched could not see it"), "{stderr}");
 }
 
 #[test]

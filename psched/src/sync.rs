@@ -271,7 +271,7 @@ pub(crate) unsafe fn kill_point(instr_addr: u64) {
 // The real semaphore keeps the count, so operations psched does not wrap,
 // such as sem_getvalue, stay consistent. A waiter that finds it zero blocks
 // in the model instead of the kernel; every post wakes all waiters to retry
-// sem_trywait. Waiters and posters must be in one process.
+// sem_trywait. Process-shared semaphores wait as `pshared` describes.
 
 unsafe fn sem_wait_impl(
     sem: *mut libc::sem_t,
@@ -280,6 +280,14 @@ unsafe fn sem_wait_impl(
     instr_addr: u64,
 ) -> c_int {
     ensure_init();
+    if let Some(shared) = crate::pshared::Sem::get(sem) {
+        let error = shared.wait(deadline, op, instr_addr);
+        if error == 0 {
+            return 0;
+        }
+        set_errno(error);
+        return -1;
+    }
     psched_glock();
     let caller = my_pt();
     sync_point(caller, op, sem.cast(), instr_addr);
@@ -360,6 +368,14 @@ pub unsafe extern "C" fn psched_sem_trywait(sem: *mut libc::sem_t) -> c_int {
 pub unsafe extern "C" fn psched_sem_post(sem: *mut libc::sem_t) -> c_int {
     ensure_init();
     let instr_addr = return_address();
+    if let Some(shared) = crate::pshared::Sem::get(sem) {
+        let error = shared.post(instr_addr);
+        if error == 0 {
+            return 0;
+        }
+        set_errno(error);
+        return -1;
+    }
     psched_glock();
     let caller = my_pt();
     let r = with_internal_depth(|| libc::sem_post(sem));
@@ -379,21 +395,6 @@ pub unsafe extern "C" fn psched_sem_post(sem: *mut libc::sem_t) -> c_int {
 
 // ── Timed condition waits ─────────────────────────────────────────────────
 
-/// The clock `pthread_cond_timedwait` measures `cond`'s deadline against,
-/// as set by pthread_condattr_setclock.
-unsafe fn cond_clock(cond: *const CondT) -> clockid_t {
-    #[cfg(target_env = "musl")]
-    let monotonic = (cond as *const c_int).add(4).read_volatile() == libc::CLOCK_MONOTONIC;
-    // glibc keeps it in __wrefs (offset 36) as __PTHREAD_COND_CLOCK_MONOTONIC_MASK.
-    #[cfg(not(target_env = "musl"))]
-    let monotonic = (cond as *const u8).add(36).cast::<u32>().read_volatile() & 2 != 0;
-    if monotonic {
-        libc::CLOCK_MONOTONIC
-    } else {
-        libc::CLOCK_REALTIME
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_pthread_cond_timedwait(
     cond: *mut CondT,
@@ -401,7 +402,7 @@ pub unsafe extern "C" fn psched_pthread_cond_timedwait(
     abstime: *const timespec,
 ) -> c_int {
     let deadline = Deadline {
-        clock: cond_clock(cond),
+        clock: crate::pshared::cond_clock(cond),
         at: *abstime,
     };
     crate::cond_wait_impl(cond, lock, Some(deadline))
@@ -439,6 +440,9 @@ unsafe fn rwlock_lock(
     instr_addr: u64,
 ) -> c_int {
     ensure_init();
+    if let Some(shared) = crate::pshared::RwLock::get(rwlock) {
+        return shared.lock(write, try_only, deadline, op, instr_addr);
+    }
     psched_glock();
     let caller = my_pt();
     sync_point(caller, op, rwlock.cast(), instr_addr);
@@ -547,6 +551,9 @@ pub unsafe extern "C" fn psched_pthread_rwlock_unlock(
 ) -> c_int {
     ensure_init();
     let instr_addr = return_address();
+    if let Some(shared) = crate::pshared::RwLock::get(rwlock) {
+        return shared.unlock(instr_addr);
+    }
     psched_glock();
     let caller = my_pt();
     let key = rwlock as usize;

@@ -242,6 +242,12 @@ add_rewrite "___pthread_mutexattr_settype" "pthread_mutexattr_settype" "__psched
 add_rewrite "___pthread_mutexattr_destroy" "pthread_mutexattr_destroy" "__psched_real_pthread_mutexattr_destroy" "psched_pthread_mutexattr_destroy" "__GI___pthread_mutexattr_destroy"
 add_rewrite "___pthread_mutex_init" "pthread_mutex_init" "__psched_real_pthread_mutex_init" "psched_pthread_mutex_init" "__GI___pthread_mutex_init"
 add_rewrite "___pthread_mutex_destroy" "pthread_mutex_destroy" "__psched_real_pthread_mutex_destroy" "psched_pthread_mutex_destroy" "__GI___pthread_mutex_destroy"
+# Init functions tell psched which objects are process-shared (see
+# src/pshared.rs). libc's own objects keep the real ones.
+add_rewrite "__pthread_cond_init" "pthread_cond_init" "__psched_real_pthread_cond_init" "psched_pthread_cond_init" ""
+add_rewrite "___pthread_rwlock_init" "pthread_rwlock_init" "__psched_real_pthread_rwlock_init" "psched_pthread_rwlock_init" ""
+add_rewrite "__new_sem_init" "sem_init" "__psched_real_sem_init" "psched_sem_init" ""
+add_rewrite "__sem_open" "sem_open" "__psched_real_sem_open" "psched_sem_open" ""
 add_rewrite "___pthread_mutex_lock" "pthread_mutex_lock" "__psched_real_pthread_mutex_lock" "psched_pthread_mutex_lock" "__GI___pthread_mutex_lock"
 add_rewrite "___pthread_mutex_trylock" "pthread_mutex_trylock" "__psched_real_pthread_mutex_trylock" "psched_pthread_mutex_trylock" "__GI___pthread_mutex_trylock"
 add_rewrite "___pthread_mutex_unlock" "pthread_mutex_unlock" "__psched_real_pthread_mutex_unlock" "psched_pthread_mutex_unlock" "__GI___pthread_mutex_unlock"

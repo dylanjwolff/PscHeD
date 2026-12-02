@@ -704,6 +704,12 @@ const PTHREAD_REWRITES: &[(&str, &str)] = &[
     ("pthread_create", "psched_pthread_create"),
     ("pthread_join", "psched_pthread_join"),
     ("pthread_exit", "psched_pthread_exit"),
+    ("pthread_mutex_init", "psched_pthread_mutex_init"),
+    ("pthread_mutex_destroy", "psched_pthread_mutex_destroy"),
+    ("pthread_cond_init", "psched_pthread_cond_init"),
+    ("pthread_rwlock_init", "psched_pthread_rwlock_init"),
+    ("sem_init", "psched_sem_init"),
+    ("sem_open", "psched_sem_open"),
     ("pthread_mutex_lock", "psched_pthread_mutex_lock"),
     ("pthread_mutex_trylock", "psched_pthread_mutex_trylock"),
     ("pthread_mutex_unlock", "psched_pthread_mutex_unlock"),
@@ -1069,17 +1075,19 @@ fn build_guarded_wrapper<'ctx>(
 ) {
     let context = module.get_context();
     let real_type = real.get_type();
-    // A variadic function, such as musl's fcntl and semctl, gets a wrapper
-    // that takes its fixed parameters and one 64-bit integer. On x86_64 a
-    // variadic caller passes that argument in the same register, so the
-    // wrapper and psched's model receive it unchanged, and the wrapper
-    // passes it on to the real function as its variadic argument.
+    // A variadic function, such as musl's fcntl, semctl, and sem_open, gets
+    // a wrapper that takes its fixed parameters and two 64-bit integers. On
+    // x86_64 a variadic caller passes those arguments in the same
+    // registers, so the wrapper and psched's model receive them unchanged,
+    // and the wrapper passes them on to the real function as its variadic
+    // arguments; a function that takes fewer ignores the rest.
     let function_type = if real_type.is_var_arg() {
         let mut params: Vec<BasicMetadataTypeEnum<'ctx>> = real_type
             .get_param_types()
             .into_iter()
             .map(BasicMetadataTypeEnum::from)
             .collect();
+        params.push(context.i64_type().into());
         params.push(context.i64_type().into());
         match real_type.get_return_type() {
             Some(ret) => ret.fn_type(&params, false),
@@ -1280,6 +1288,34 @@ const MUSL_REWRITES: &[LibcRewrite] = &[
         public: "pthread_cond_timedwait",
         real: "__psched_real_pthread_cond_timedwait",
         psched: "psched_pthread_cond_timedwait",
+        diverges: false,
+    },
+    LibcRewrite {
+        implementation: "pthread_cond_init",
+        public: "pthread_cond_init",
+        real: "__psched_real_pthread_cond_init",
+        psched: "psched_pthread_cond_init",
+        diverges: false,
+    },
+    LibcRewrite {
+        implementation: "pthread_rwlock_init",
+        public: "pthread_rwlock_init",
+        real: "__psched_real_pthread_rwlock_init",
+        psched: "psched_pthread_rwlock_init",
+        diverges: false,
+    },
+    LibcRewrite {
+        implementation: "sem_init",
+        public: "sem_init",
+        real: "__psched_real_sem_init",
+        psched: "psched_sem_init",
+        diverges: false,
+    },
+    LibcRewrite {
+        implementation: "sem_open",
+        public: "sem_open",
+        real: "__psched_real_sem_open",
+        psched: "psched_sem_open",
         diverges: false,
     },
     LibcRewrite {
