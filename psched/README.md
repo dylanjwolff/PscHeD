@@ -285,8 +285,18 @@ close or replace them: `close` of one reports success, `close_range` and
 integration mode guards these calls the way it reaches I/O.
 
 Writes are assumed to fit in the free buffer space once a descriptor reports
-writable. `epoll_wait` and `epoll_pwait` wait on the epoll descriptor like a
-`poll` on it, so a wait with a timeout expires in virtual time. `select`,
+writable. The kernel grows a TCP socket's buffers as it measures, in real
+time, how fast the connection drains, so how much a write accepts would
+vary between runs of one seed. A modeled `connect` or `accept` therefore
+fixes the socket's send and receive buffers at the sizes they have then.
+Likewise, a process that exits hands the schedule on before the kernel has
+torn it down, so each scheduling decision first waits, up to a second of
+real time, for such processes to die: what their deaths make ready, such as
+a parent's pidfd or the far end of a pipe or socket, is then ready for the
+decision in every run.
+
+`epoll_wait` and `epoll_pwait` wait on the epoll descriptor like a `poll` on
+it, so a wait with a timeout expires in virtual time. `select`,
 `ppoll`, `epoll_pwait2`, and opening FIFOs are not modeled.
 
 ### Kernel locks

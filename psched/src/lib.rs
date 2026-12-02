@@ -359,6 +359,7 @@ impl State {
     /// once their descriptors are ready; when no task can run but some wait
     /// on I/O, this waits in the kernel for one of them.
     unsafe fn choose_task(&mut self, caller: PthreadT, avoid_self: bool) -> Option<TaskChoice> {
+        task_provider::settle_exits();
         task_provider::wake_io_waiters(false);
         self.expire_due_waits();
         loop {

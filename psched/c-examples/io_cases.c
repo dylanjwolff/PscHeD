@@ -987,6 +987,56 @@ static int run_once(void) {
     return !ok || killer_result != 0;
 }
 
+#elif defined(CASE_IO_TCP_BUFFERS_FIXED)
+
+/* One task sends 16 MB to itself over a loopback TCP connection, 16 KB at a
+   time. The kernel would grow the receiving socket's buffer as it measures
+   the transfer in real time, so how much later reads return could differ
+   between runs of one seed; psched fixes the buffer sizes when it accepts
+   the connection ("F"). */
+#define EXPECTED_TRACES 1
+
+static int rcvbuf(int fd) {
+    int size = 0;
+    socklen_t len = sizeof size;
+    getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, &len);
+    return size;
+}
+
+static int run_once(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t addr_len = sizeof addr;
+    if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        listen(listener, 1) != 0 ||
+        getsockname(listener, (struct sockaddr *)&addr, &addr_len) != 0)
+        return fail("listen");
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    if (client < 0 || connect(client, (struct sockaddr *)&addr, sizeof addr) != 0)
+        return fail("connect");
+    int server = accept(listener, 0, 0);
+    if (server < 0)
+        return fail("accept");
+    int before = rcvbuf(server);
+    static char buf[16384];
+    for (int i = 0; i < 1024; i++) {
+        if (write(client, buf, sizeof buf) != (ssize_t)sizeof buf)
+            return fail("write");
+        for (size_t got = 0; got < sizeof buf;) {
+            ssize_t n = read(server, buf, sizeof buf - got);
+            if (n <= 0)
+                return fail("read");
+            got += (size_t)n;
+        }
+    }
+    if (rcvbuf(server) == before)
+        mark('F');
+    close(server);
+    close(client);
+    close(listener);
+    return 0;
+}
+
 #else
 #error "define one CASE_IO_* variant"
 #endif

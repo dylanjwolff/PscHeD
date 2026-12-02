@@ -321,7 +321,55 @@ unsafe fn modeled_syscall(instr_addr: u64, nr: c_long, mut args: [c_long; 6]) ->
     }
     let r = crate::psched_raw_syscall(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
     crate::files::after_syscall(nr, &args, r);
+    match nr {
+        libc::SYS_connect if r == 0 || r == -c_long::from(libc::EINPROGRESS) => {
+            fix_tcp_buffers(args[0] as c_int)
+        }
+        libc::SYS_accept | libc::SYS_accept4 if r >= 0 => fix_tcp_buffers(r as c_int),
+        _ => {}
+    }
     r
+}
+
+/// Fixes the send and receive buffer sizes of `fd`, if it is a TCP socket,
+/// at their current sizes. The kernel otherwise grows them as it measures
+/// how fast the connection drains, in real time, and how much a write
+/// accepts or a read returns would depend on it, so one seed could not
+/// replay a transfer. Setting a size, here to what the socket has, turns
+/// that off for the socket.
+unsafe fn fix_tcp_buffers(fd: c_int) {
+    let option = |level: c_int, name: c_int| {
+        let mut value: c_int = 0;
+        let mut len = size_of::<c_int>() as libc::socklen_t;
+        let r = raw_syscall6(
+            libc::SYS_getsockopt,
+            fd.into(),
+            level.into(),
+            name.into(),
+            &mut value as *mut c_int as c_long,
+            &mut len as *mut libc::socklen_t as c_long,
+            0,
+        );
+        (r == 0).then_some(value)
+    };
+    if option(libc::SOL_SOCKET, libc::SO_PROTOCOL) != Some(libc::IPPROTO_TCP) {
+        return;
+    }
+    for name in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // The kernel reports twice the size it was set to.
+        if let Some(size) = option(libc::SOL_SOCKET, name) {
+            let half = size / 2;
+            raw_syscall6(
+                libc::SYS_setsockopt,
+                fd.into(),
+                libc::SOL_SOCKET.into(),
+                name.into(),
+                &half as *const c_int as c_long,
+                size_of::<c_int>() as c_long,
+                0,
+            );
+        }
+    }
 }
 
 /// Entry point for code that is about to execute a raw I/O `syscall`

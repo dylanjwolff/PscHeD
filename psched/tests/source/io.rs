@@ -255,6 +255,12 @@ fn tcp_loopback_poll_accept_connect() {
 }
 
 #[test]
+fn tcp_buffers_keep_their_size_through_a_transfer() {
+    let stdout = run_case("CASE_IO_TCP_BUFFERS_FIXED", &[]);
+    assert!(stdout.contains("traces=1: F"), "{stdout}");
+}
+
+#[test]
 fn file_writes_are_scheduling_points() {
     let stdout = run_case("CASE_IO_FILE_THREADS", &[]);
     assert!(stdout.contains("traces=6"), "{stdout}");

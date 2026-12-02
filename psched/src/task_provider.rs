@@ -976,6 +976,9 @@ struct SharedTask {
 struct HandedOff {
     pid: libc::pid_t,
     parent: libc::pid_t,
+    /// Set once a scheduling decision waited for the process to die (see
+    /// [`settle_exits`]).
+    settled: u8,
 }
 
 /// Records that the calling process hands over the schedule for good as it
@@ -985,6 +988,7 @@ unsafe fn record_handed_off(ps: *mut ProcessShared) {
     let entry = HandedOff {
         pid: libc::getpid(),
         parent: libc::getppid(),
+        settled: 0,
     };
     let entries = &mut (*ps).handed_off;
     // A process that is never reaped leaves its entry behind; once the
@@ -1013,6 +1017,31 @@ pub(crate) fn in_own_slot() -> bool {
     }
 }
 
+/// Real time, in milliseconds, that [`settle_exits`] waits for each
+/// process to die.
+const EXIT_SETTLE_MS: libc::c_int = 1000;
+
+/// Before a scheduling decision: waits until each process that handed over
+/// the schedule as it exited has died, so that what its death makes ready,
+/// such as its parent's pidfd or the far end of its pipes and sockets, is
+/// ready for the decision whatever the kernel's speed in tearing it down.
+/// Waits for each process once, and at most [`EXIT_SETTLE_MS`]: one that
+/// takes longer, such as one stuck in its exit on I/O that only a scheduled
+/// task can unblock, goes on dying outside the schedule.
+pub(crate) unsafe fn settle_exits() {
+    let ps = PROCESS_SHARED.load(Ordering::Acquire);
+    if ps.is_null() {
+        return;
+    }
+    let me = libc::getpid();
+    for entry in (*ps).handed_off.iter_mut() {
+        if entry.pid > 0 && entry.pid != me && entry.settled == 0 {
+            entry.settled = 1;
+            crate::signals::wait_dead(entry.pid, EXIT_SETTLE_MS);
+        }
+    }
+}
+
 /// Before the caller asks the kernel whether a child changed state with
 /// `waitpid(pid, ...)`: waits until each matching child that handed over
 /// the schedule as it exited has died, so whether the child is reported
@@ -1028,7 +1057,7 @@ pub(crate) unsafe fn reap_handed_off(pid: libc::pid_t) {
     for entry in (*ps).handed_off.iter_mut() {
         if entry.pid > 0 && entry.parent == me && (pid <= 0 || entry.pid == pid) {
             let child = std::mem::replace(&mut entry.pid, 0);
-            crate::signals::wait_dead(child);
+            crate::signals::wait_dead(child, -1);
         }
     }
 }
