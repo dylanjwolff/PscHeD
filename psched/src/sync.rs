@@ -28,6 +28,7 @@ pub(crate) struct Deadline {
 #[derive(Clone, Copy)]
 pub(crate) enum WaitOn {
     Sem(usize),
+    Futex(usize),
     Cond(usize),
     RwLock(usize),
     Once,
@@ -215,6 +216,11 @@ impl State {
                     waiters.retain(|&w| w != pt);
                 }
             }
+            WaitOn::Futex(key) => {
+                if let Some(waiters) = self.futex_waiters.get_mut(&key) {
+                    waiters.retain(|&(w, _)| w != pt);
+                }
+            }
             WaitOn::Cond(key) => {
                 if let Some(cond) = self.conds.get_mut(&key) {
                     cond.waiters.retain(|&w| w != pt);
@@ -391,6 +397,137 @@ pub unsafe extern "C" fn psched_sem_post(sem: *mut libc::sem_t) -> c_int {
         set_errno(e);
     }
     r
+}
+
+// ── Futexes ───────────────────────────────────────────────────────────────
+//
+// Raw futex calls, as programs that build their own blocking primitives make
+// (HotSpot's safepoint barrier, for one), are modeled rather than passed to
+// the kernel, where a waiter would keep the turn. Only one task runs at a
+// time, so FUTEX_WAIT compares the word and queues the caller in one step,
+// as the kernel does, and blocks it in the model; FUTEX_WAKE makes up to the
+// requested number of queued waiters runnable, in the order they queued.
+// A futex in memory shared with other processes is not modeled.
+
+/// `futex(2)` with the raw syscall arguments: the raw result, or -errno.
+/// None before psched starts and for callers it does not schedule, whose
+/// calls go to the kernel.
+pub(crate) unsafe fn futex(args: &[c_long; 6], instr_addr: u64) -> Option<c_long> {
+    ensure_init();
+    let addr = args[0] as usize;
+    let op = args[1] as c_int;
+    let val = args[2] as u32;
+    let cmd = op & !(libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME);
+    psched_glock();
+    let caller = my_pt();
+    if !st().threads.contains(&caller) {
+        psched_gunlock();
+        return None;
+    }
+    psched_gunlock();
+    if op & libc::FUTEX_PRIVATE_FLAG == 0 && crate::pshared::in_shared_mapping(addr) {
+        task_provider::fail_execution(&format!(
+            "psched: futex at {addr:#x} in shared memory is not modeled\n"
+        ));
+    }
+    let r = match cmd {
+        libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET => {
+            let bitset = if cmd == libc::FUTEX_WAIT {
+                u32::MAX
+            } else {
+                args[5] as u32
+            };
+            let timeout = args[3] as *const timespec;
+            let deadline = if timeout.is_null() {
+                None
+            } else if !valid(&*timeout) {
+                return Some(-c_long::from(libc::EINVAL));
+            } else if cmd == libc::FUTEX_WAIT {
+                // Relative, on CLOCK_MONOTONIC.
+                Some(after(libc::CLOCK_MONOTONIC, *timeout))
+            } else {
+                let clock = if op & libc::FUTEX_CLOCK_REALTIME != 0 {
+                    libc::CLOCK_REALTIME
+                } else {
+                    libc::CLOCK_MONOTONIC
+                };
+                Some(Deadline {
+                    clock,
+                    at: *timeout,
+                })
+            };
+            if bitset == 0 || addr % 4 != 0 {
+                return Some(-c_long::from(libc::EINVAL));
+            }
+            futex_wait(addr, val, bitset, deadline, instr_addr)
+        }
+        libc::FUTEX_WAKE | libc::FUTEX_WAKE_BITSET => {
+            let bitset = if cmd == libc::FUTEX_WAKE {
+                u32::MAX
+            } else {
+                args[5] as u32
+            };
+            if bitset == 0 || addr % 4 != 0 {
+                return Some(-c_long::from(libc::EINVAL));
+            }
+            futex_wake(addr, val, bitset, instr_addr)
+        }
+        _ => task_provider::fail_execution(&format!(
+            "psched: futex operation {cmd} is not modeled\n"
+        )),
+    };
+    Some(r)
+}
+
+unsafe fn futex_wait(
+    addr: usize,
+    val: u32,
+    bitset: u32,
+    deadline: Option<Deadline>,
+    instr_addr: u64,
+) -> c_long {
+    psched_glock();
+    let caller = my_pt();
+    sync_point(caller, "futex_wait", addr as *const c_void, instr_addr);
+    let word = &*(addr as *const std::sync::atomic::AtomicU32);
+    let r = if word.load(Ordering::SeqCst) != val {
+        -c_long::from(libc::EAGAIN)
+    } else {
+        st().futex_waiters
+            .entry(addr)
+            .or_default()
+            .push((caller, bitset));
+        if st().block_on(caller, WaitOn::Futex(addr), deadline) {
+            -c_long::from(libc::ETIMEDOUT)
+        } else {
+            0
+        }
+    };
+    psched_gunlock();
+    r
+}
+
+unsafe fn futex_wake(addr: usize, count: u32, bitset: u32, instr_addr: u64) -> c_long {
+    psched_glock();
+    let caller = my_pt();
+    let mut woken = Vec::new();
+    if let Some(waiters) = st().futex_waiters.get_mut(&addr) {
+        waiters.retain(|&(w, mask)| {
+            let wake = woken.len() < count as usize && mask & bitset != 0;
+            if wake {
+                woken.push(w);
+            }
+            !wake
+        });
+        if waiters.is_empty() {
+            st().futex_waiters.remove(&addr);
+        }
+    }
+    let n = woken.len() as c_long;
+    st().wake_all(woken);
+    sync_point(caller, "futex_wake", addr as *const c_void, instr_addr);
+    psched_gunlock();
+    n
 }
 
 // ── Timed condition waits ─────────────────────────────────────────────────

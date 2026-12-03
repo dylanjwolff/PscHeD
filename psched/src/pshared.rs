@@ -181,25 +181,27 @@ fn last_errno() -> c_int {
 
 // ── The registry ──────────────────────────────────────────────────────────
 
-/// Whether the mapping holding `addr` is shared, from /proc/self/maps.
-fn in_shared_mapping(addr: usize) -> bool {
-    let Ok(maps) = with_internal_depth(|| std::fs::read_to_string("/proc/self/maps")) else {
-        return false;
-    };
-    maps.lines().any(|line| {
+/// The mapping holding `addr`, from /proc/self/maps: its start, end, and
+/// whether it is shared.
+pub(crate) fn mapping_of(addr: usize) -> Option<(usize, usize, bool)> {
+    let maps = with_internal_depth(|| std::fs::read_to_string("/proc/self/maps")).ok()?;
+    maps.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
-        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
-            return false;
-        };
-        let Some((lo, hi)) = range.split_once('-') else {
-            return false;
-        };
-        let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
-        else {
-            return false;
-        };
-        (lo..hi).contains(&addr) && perms.as_bytes().get(3) == Some(&b's')
+        let (range, perms) = (fields.next()?, fields.next()?);
+        let (lo, hi) = range.split_once('-')?;
+        let (lo, hi) = (
+            usize::from_str_radix(lo, 16).ok()?,
+            usize::from_str_radix(hi, 16).ok()?,
+        );
+        (lo..hi)
+            .contains(&addr)
+            .then(|| (lo, hi, perms.as_bytes().get(3) == Some(&b's')))
     })
+}
+
+/// Whether the mapping holding `addr` is shared.
+pub(crate) fn in_shared_mapping(addr: usize) -> bool {
+    mapping_of(addr).is_some_and(|(_, _, shared)| shared)
 }
 
 /// Whether the object at `obj` was initialized as a process-shared `kind`.

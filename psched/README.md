@@ -136,7 +136,7 @@ Useful environment variables:
 | `PSCHED_SCHEDULER` | random | Set to `dfs` for depth-first exploration |
 | `PSCHED_LOG` | unset | Set to `1` to log scheduling decisions |
 | `PSCHED_FUZZ_SCHEDULES` | `5` | Schedules executed for each libFuzzer input |
-| `PSCHED_SECCOMP` | unset | Set to `1` on Linux x86_64 to trap unsupported raw synchronization syscalls and route I/O issued outside psched through the I/O model |
+| `PSCHED_SECCOMP` | unset | Set to `1` on Linux x86_64 to model raw futex syscalls and route I/O issued outside psched through the I/O model |
 
 ## Synchronization and time
 
@@ -146,6 +146,16 @@ Mutexes, condition variables (including `pthread_cond_timedwait` and
 `pthread_once`, and sleeps (`nanosleep`, `clock_nanosleep`, `usleep`,
 `sleep`) are scheduling points. A task blocked on one is not runnable until
 another task releases it.
+
+Raw `futex` calls, which programs that build their own blocking primitives
+make (HotSpot's safepoint barrier, for one), are modeled rather than passed
+to the kernel: through `syscall()` in every mode, and as raw syscall
+instructions under `PSCHED_SECCOMP=1` or e9patch. `FUTEX_WAIT` and
+`FUTEX_WAIT_BITSET` are scheduling points that compare the word and block
+the task in the model, with their timeouts in virtual time; `FUTEX_WAKE` and
+`FUTEX_WAKE_BITSET` wake up to the requested number of blocked tasks, in
+the order they blocked. Other operations, and futexes in memory shared with
+other processes, end the execution with an error.
 
 Deadlines pass in virtual time. A timed wait or sleep expires once the
 virtual clock reaches its deadline. Every scheduling point moves the clock
@@ -294,7 +304,12 @@ die, on their pidfds and without a timeout: what their deaths make ready,
 such as a parent's pidfd or the far end of a pipe or socket, is then ready
 for the decision in every run. By then the process runs no more program
 code, except, when psched is linked into the program, for atexit handlers
-registered before psched started.
+registered before psched started. Threads end the same way under an
+instrumented libc: a thread stays scheduled through libc's teardown, such
+as its TLS destructors and handing back its stack and malloc caches, and
+hands the schedule on at the syscall that ends it. A task of its process
+that runs next first waits until the kernel has ended the thread: glibc
+reuses an ended thread's stack only then.
 
 `epoll_wait` and `epoll_pwait` wait on the epoll descriptor like a `poll` on
 it, so a wait with a timeout expires in virtual time. `select`,
@@ -391,7 +406,11 @@ libraries:
 ```
 
 Run the resulting binary with the matching instrumented libc bundle. The
-exact output paths are reported by the instrumentation script.
+exact output paths are reported by the instrumentation script. An
+instrumented shared library works without the program being instrumented:
+its hooks find psched through the program's dynamic section. Put it where
+the program loads it from, such as a directory in
+`PSCHED_EXTRA_LIBRARY_PATH`, or a copy of a JDK for its `libjvm.so`.
 
 ## Sanitizers and fuzzing
 
@@ -445,8 +464,15 @@ cargo xtask build all --provider all
 ```
 
 `--provider native` uses native OS tasks. `--provider coro` uses coroutine
-emulation. If omitted, both providers are built. The default profile is
-`release`; pass `--profile debug` for development builds.
+emulation: each process's tasks are coroutines on one kernel thread, each
+running on the stack libc allocated for its thread. Calls that name a thread
+to the kernel (`pthread_getaffinity_np`, `pthread_setaffinity_np`,
+`pthread_getschedparam`, `pthread_setschedparam`, `pthread_setschedprio`,
+`pthread_getname_np`, `pthread_setname_np`, and `pthread_getcpuclockid`)
+name that kernel thread, so every task of a process shares its affinity,
+scheduling policy, name, and CPU clock. If omitted, both providers are
+built. The default profile is `release`; pass `--profile debug` for
+development builds.
 
 Artifacts are content-addressed under `target/psched-artifacts`. An unchanged
 psched source tree, libc checkout, provider, profile, and toolchain reuse the

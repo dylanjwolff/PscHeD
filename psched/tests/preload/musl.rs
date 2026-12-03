@@ -23,6 +23,39 @@ fn artifact() -> ArtifactManifest {
 }
 
 #[test]
+fn threads_can_ask_the_kernel_about_each_other() {
+    // These calls pass a thread's ID to the kernel, and pthread_getattr_np
+    // reports the thread's stack. Under coro, libc's descriptors of the
+    // threads it started hold IDs psched made up, and each task must run on
+    // the stack libc reports.
+    let artifact = artifact();
+    let source = temp_dir().join("thread-kernel-calls.c");
+    let binary = temp_dir().join("thread-kernel-calls");
+    std::fs::write(&source, include_str!("support/thread_kernel_calls.c"))
+        .expect("write thread kernel call test");
+    let status = Command::new("musl-gcc")
+        .args(["-pthread", "-o"])
+        .arg(&binary)
+        .arg(&source)
+        .status()
+        .expect("compile thread kernel call test");
+    assert!(status.success(), "compile thread kernel call test failed");
+    let output = Command::new("timeout")
+        .args(["--kill-after=5s", "30s"])
+        .arg(artifact.runner.expect("musl artifact runner"))
+        .arg(binary)
+        .output()
+        .expect("run thread kernel call test");
+    let ok = "getattr=0 on_stack=1 affinity=0 sched=0 cpuclock=0 setname=0 getname=0";
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("self {ok}\nmain {ok}\n"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn ordinary_binary_runs_with_instrumented_musl_preloaded() {
     let artifact = artifact();
     let source = temp_dir().join("preload-smoke.c");

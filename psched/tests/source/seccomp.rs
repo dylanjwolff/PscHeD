@@ -150,26 +150,20 @@ fn seccomp_traps_reach_threads_that_block_every_signal() {
 }
 
 #[test]
-fn seccomp_rejects_raw_futex_outside_psched() {
+fn seccomp_models_raw_futex_calls() {
     let program = build_example("seccomp_raw_futex");
     let output = run_with_timeout(&program, &[("PSCHED_SECCOMP", "1")]);
     assert!(
-        !output.timed_out,
-        "seccomp_raw_futex timed out\nstdout:\n{}\nstderr:\n{}",
-        output.stdout, output.stderr
-    );
-    assert!(
-        !output.status.success(),
-        "seccomp_raw_futex unexpectedly exited cleanly\nstdout:\n{}\nstderr:\n{}",
+        !output.timed_out && output.status.success(),
+        "seccomp_raw_futex failed (timed out: {})\nstdout:\n{}\nstderr:\n{}",
+        output.timed_out,
         output.stdout,
         output.stderr
     );
-    assert!(
-        output
-            .stderr
-            .contains("psched: intercepted raw futex/clone syscall outside psched"),
-        "seccomp_raw_futex did not print expected diagnostic\nstdout:\n{}\nstderr:\n{}",
-        output.stdout,
+    // -110 is ETIMEDOUT and -11 EAGAIN.
+    assert_eq!(
+        output.stdout, "timed=-110 changed=-11 woken=0\n",
+        "{}",
         output.stderr
     );
 }

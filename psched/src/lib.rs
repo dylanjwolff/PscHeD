@@ -26,6 +26,7 @@ pub use event::{AccessKind, Event, EventKind};
 
 mod fuzzing;
 mod io;
+mod kernel_thread;
 mod locks;
 mod pshared;
 mod seccomp;
@@ -142,6 +143,9 @@ struct State {
     barriers: HashMap<usize, SBarrier>,
     /// Tasks blocked on each semaphore; see `sync`.
     sem_waiters: HashMap<usize, Vec<PthreadT>>,
+    /// Tasks blocked on each futex word, in the order they queued, with the
+    /// bitset each waits for; see `sync`.
+    futex_waiters: HashMap<usize, Vec<(PthreadT, u32)>>,
     rwlocks: HashMap<usize, sync::SRwLock>,
     /// pthread_once controls being initialized, with the tasks waiting.
     once_running: HashMap<usize, Vec<PthreadT>>,
@@ -176,6 +180,7 @@ impl State {
             conds: HashMap::new(),
             barriers: HashMap::new(),
             sem_waiters: HashMap::new(),
+            futex_waiters: HashMap::new(),
             rwlocks: HashMap::new(),
             once_running: HashMap::new(),
             inits: pshared::Inits::default(),
@@ -1093,6 +1098,7 @@ unsafe fn virt_syscall(number: libc::c_long, args: &[libc::c_long; 6]) -> Option
                 _ => -libc::c_long::from(*libc::__errno_location()),
             },
         ),
+        libc::SYS_futex => sync::futex(args, return_address()),
         libc::SYS_clock_gettime => {
             let r = virt::psched_clock_gettime(args[0] as libc::clockid_t, args[1] as *mut _);
             Some(if r == 0 {
@@ -1822,7 +1828,11 @@ pub(crate) extern "C" fn trampoline(raw: *mut libc::c_void) -> *mut libc::c_void
         let retval = routine(arg);
         // Scheduler cleanup then return naturally from the thread routine.
         // We intentionally do NOT call libc::pthread_exit here: doing so from
-        // Rust conflicts with glibc's _Unwind_ForcedUnwind mechanism.
+        // Rust conflicts with glibc's _Unwind_ForcedUnwind mechanism. With an
+        // instrumented libc, the thread stays scheduled through libc's
+        // teardown, such as TLS destructors and returning its stack and
+        // malloc caches, and leaves at its exit syscall (psched_thread_exit).
+        #[cfg(not(feature = "instrumented-libc"))]
         do_thread_exit(self_pt);
         retval
     }
@@ -2087,7 +2097,7 @@ pub unsafe extern "C" fn psched_pthread_join(
 pub unsafe extern "C" fn psched_pthread_exit(retval: *mut libc::c_void) -> ! {
     ensure_init();
     task_provider::coro_exit_current(Some(retval), None);
-    do_thread_exit(my_pt());
+    leave_thread_schedule();
     // Use the raw exit syscall to terminate this thread without going through
     // glibc's pthread_exit, which uses _Unwind_ForcedUnwind and conflicts with
     // Rust's own unwinding infrastructure.
@@ -2102,19 +2112,7 @@ pub unsafe extern "C" fn psched_pthread_exit(retval: *mut libc::c_void) -> ! {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_thread_exit() -> ! {
     task_provider::coro_exit_current(None, None);
-    // A thread that returned from psched's trampoline is already gone from the
-    // scheduler; one that ended through libc's pthread_exit is not. `info`
-    // keeps exited threads, so ask `threads`: exiting twice would wake a
-    // second task while the first still runs.
-    if INITED.load(Ordering::SeqCst) {
-        let caller = my_pt();
-        psched_glock();
-        let registered = st().threads.contains(&caller);
-        psched_gunlock();
-        if registered {
-            do_thread_exit(caller);
-        }
-    }
+    leave_thread_schedule();
     loop {
         seccomp::raw_syscall6(libc::SYS_exit, 0, 0, 0, 0, 0, 0);
     }
@@ -2125,7 +2123,30 @@ pub unsafe extern "C" fn psched_thread_exit() -> ! {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_unmapself(base: *mut libc::c_void, size: usize) -> ! {
     task_provider::coro_exit_current(None, Some((base as usize, size)));
+    leave_thread_schedule();
     psched_raw_unmapself(base, size)
+}
+
+/// Hands the schedule on for good from a thread that runs nothing more than
+/// the syscalls that end it, and has the tasks of this process that run
+/// next wait until the kernel has ended it (see
+/// `task_provider::settle_thread_exits`).
+unsafe fn leave_thread_schedule() {
+    // A thread psched never scheduled, or one that already left, such as
+    // through psched_pthread_exit, has nothing to hand on. `info` keeps
+    // exited threads, so ask `threads`: exiting twice would wake a second
+    // task while the first still runs.
+    if !INITED.load(Ordering::SeqCst) {
+        return;
+    }
+    let caller = my_pt();
+    psched_glock();
+    let registered = st().threads.contains(&caller);
+    psched_gunlock();
+    if registered {
+        task_provider::record_thread_exit();
+        do_thread_exit(caller);
+    }
 }
 
 core::arch::global_asm!(

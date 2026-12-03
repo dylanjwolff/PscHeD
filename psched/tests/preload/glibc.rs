@@ -342,3 +342,104 @@ int main(void)
     let first = addresses();
     assert_eq!(first, addresses(), "addresses moved between runs");
 }
+
+#[test]
+fn threads_can_ask_the_kernel_about_each_other() {
+    // These calls pass a thread's ID to the kernel. Under coro, libc's
+    // descriptors of the threads it started hold IDs psched made up, which
+    // the kernel answers with ESRCH; a JVM aborts when pthread_getattr_np
+    // fails.
+    let glibc = build_instrumented_glibc();
+    let temp = temp_dir();
+    let source = temp.join("thread-kernel-calls.c");
+    let binary = temp.join("thread-kernel-calls");
+    std::fs::write(&source, include_str!("support/thread_kernel_calls.c"))
+    .expect("write thread kernel call test");
+    let mut command = Command::new("gcc");
+    command.args(["-pthread", "-o"]).arg(&binary).arg(&source);
+    run(command, "build thread kernel call test");
+    let mut command = Command::new("timeout");
+    command
+        .args(["--kill-after=5s", "30s"])
+        .arg(&glibc.preload_runner)
+        .arg(&binary);
+    let output = run(command, "run thread kernel call test");
+    let ok = "getattr=0 on_stack=1 affinity=0 sched=0 cpuclock=0 setname=0 getname=0";
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("self {ok}\nmain {ok}\n"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn ended_threads_free_their_stacks_in_every_run() {
+    // glibc gives a new thread the cached stack of an ended detached thread
+    // only once the kernel has ended that thread, so the next task waits for
+    // it: otherwise each run's stack addresses would depend on how fast the
+    // kernel ended the thread.
+    let allowed = Command::new("setarch")
+        .args([std::env::consts::ARCH, "-R", "true"])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !allowed {
+        eprintln!("skipped: this host does not allow setarch -R");
+        return;
+    }
+    let glibc = build_instrumented_glibc();
+    let temp = temp_dir();
+    let source = temp.join("stack-reuse.c");
+    let binary = temp.join("stack-reuse");
+    std::fs::write(
+        &source,
+        r#"
+#include <pthread.h>
+#include <stdio.h>
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t done = PTHREAD_COND_INITIALIZER;
+static int finished;
+static void *worker(void *arg)
+{
+    int local;
+    printf("%p\n", (void *)&local);
+    pthread_mutex_lock(&lock);
+    finished++;
+    pthread_cond_signal(&done);
+    pthread_mutex_unlock(&lock);
+    return arg;
+}
+int main(void)
+{
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    for (int i = 0; i < 20; i++) {
+        pthread_t thread;
+        pthread_create(&thread, &attr, worker, 0);
+        pthread_mutex_lock(&lock);
+        while (finished <= i)
+            pthread_cond_wait(&done, &lock);
+        pthread_mutex_unlock(&lock);
+    }
+    return 0;
+}
+"#,
+    )
+    .expect("write stack reuse test");
+    let mut command = Command::new("gcc");
+    command.args(["-pthread", "-o"]).arg(&binary).arg(&source);
+    run(command, "build stack reuse test");
+    let stacks = || {
+        let mut command = Command::new("timeout");
+        command
+            .args(["--kill-after=5s", "30s"])
+            .arg(&glibc.preload_runner)
+            .arg(&binary);
+        String::from_utf8_lossy(&run(command, "run stack reuse test").stdout).into_owned()
+    };
+    let first = stacks();
+    for _ in 0..4 {
+        assert_eq!(first, stacks(), "thread stacks moved between runs");
+    }
+}
