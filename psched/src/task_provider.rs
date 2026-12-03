@@ -202,6 +202,22 @@ pub(crate) unsafe fn retire_process(slot: i32) {
     }
 }
 
+/// How a process leaves the schedule for good.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Departure {
+    /// It exits and runs no more program code, as in the instrumented
+    /// libc's `_exit`: scheduling decisions wait for it to die (see
+    /// [`settle_exits`]).
+    Exit,
+    /// It exits, but program code still runs first that may wait for other
+    /// processes, such as atexit handlers when psched is linked into the
+    /// program: nothing waits for it to die but its reaper.
+    ExitRunningCode,
+    /// It executes a program that runs outside the schedule, which dies
+    /// whenever it ends; its parent waits for it as for any descriptor.
+    Exec,
+}
+
 /// [`SharedTask::deadline`] of a task not in a timed wait.
 pub(crate) const NO_DEADLINE: u64 = u64::MAX;
 
@@ -976,19 +992,19 @@ struct SharedTask {
 struct HandedOff {
     pid: libc::pid_t,
     parent: libc::pid_t,
-    /// Set once a scheduling decision waited for the process to die (see
-    /// [`settle_exits`]).
+    /// Set once a scheduling decision waited for the process to die, or
+    /// from the start when none should (see [`settle_exits`]).
     settled: u8,
 }
 
 /// Records that the calling process hands over the schedule for good as it
-/// exits. It still runs the rest of its exit, such as atexit handlers and
-/// the stdio flush, before it dies.
-unsafe fn record_handed_off(ps: *mut ProcessShared) {
+/// exits, so that its reaper and, when `settle`, the next scheduling
+/// decision wait for it to die (see [`settle_exits`]).
+unsafe fn record_handed_off(ps: *mut ProcessShared, settle: bool) {
     let entry = HandedOff {
         pid: libc::getpid(),
         parent: libc::getppid(),
-        settled: 0,
+        settled: u8::from(!settle),
     };
     let entries = &mut (*ps).handed_off;
     // A process that is never reaped leaves its entry behind; once the
@@ -1017,17 +1033,16 @@ pub(crate) fn in_own_slot() -> bool {
     }
 }
 
-/// Real time, in milliseconds, that [`settle_exits`] waits for each
-/// process to die.
-const EXIT_SETTLE_MS: libc::c_int = 1000;
-
 /// Before a scheduling decision: waits until each process that handed over
-/// the schedule as it exited has died, so that what its death makes ready,
-/// such as its parent's pidfd or the far end of its pipes and sockets, is
-/// ready for the decision whatever the kernel's speed in tearing it down.
-/// Waits for each process once, and at most [`EXIT_SETTLE_MS`]: one that
-/// takes longer, such as one stuck in its exit on I/O that only a scheduled
-/// task can unblock, goes on dying outside the schedule.
+/// the schedule as it exited, and runs no more program code, has died, so
+/// that what its death makes ready, such as its parent's pidfd or the far
+/// end of its pipes and sockets, is ready for every decision that follows,
+/// however fast the kernel tears the process down. The wait is on the
+/// process's pidfd, with no timeout: its death depends on no scheduled task.
+/// A process that still runs program code as it exits ([`Departure::ExitRunningCode`])
+/// is not waited for, since that code may wait on the scheduled tasks; what
+/// its death makes ready then depends on the kernel's timing. Waits for
+/// each process once.
 pub(crate) unsafe fn settle_exits() {
     let ps = PROCESS_SHARED.load(Ordering::Acquire);
     if ps.is_null() {
@@ -1037,7 +1052,7 @@ pub(crate) unsafe fn settle_exits() {
     for entry in (*ps).handed_off.iter_mut() {
         if entry.pid > 0 && entry.pid != me && entry.settled == 0 {
             entry.settled = 1;
-            crate::signals::wait_dead(entry.pid, EXIT_SETTLE_MS);
+            crate::signals::wait_dead(entry.pid);
         }
     }
 }
@@ -1057,7 +1072,7 @@ pub(crate) unsafe fn reap_handed_off(pid: libc::pid_t) {
     for entry in (*ps).handed_off.iter_mut() {
         if entry.pid > 0 && entry.parent == me && (pid <= 0 || entry.pid == pid) {
             let child = std::mem::replace(&mut entry.pid, 0);
-            crate::signals::wait_dead(child, -1);
+            crate::signals::wait_dead(child);
         }
     }
 }
@@ -1619,7 +1634,7 @@ impl ProcessTaskProvider {
         process_log(format_args!("pid {} child resumed", libc::getpid()));
     }
 
-    unsafe fn process_exit_impl(next: Option<TaskChoice>, exiting: bool) {
+    unsafe fn process_exit_impl(next: Option<TaskChoice>, departure: Departure) {
         let current = PROCESS_SLOT.swap(-1, Ordering::AcqRel);
         if current < 0 {
             return;
@@ -1630,10 +1645,8 @@ impl ProcessTaskProvider {
         }
         (*ps).slots[current as usize].active = 0;
         deactivate_process_tasks(ps, current);
-        // A process that leaves to run an unscheduled program dies whenever
-        // that program ends; its parent waits for it as for any descriptor.
-        if exiting {
-            record_handed_off(ps);
+        if departure != Departure::Exec {
+            record_handed_off(ps, departure == Departure::Exit);
         }
         process_log(format_args!(
             "pid {} exit slot {}, next slot {} thread {:#x}",
@@ -1851,11 +1864,9 @@ impl ProcessTaskProvider {
         self.after_fork_child_impl();
     }
 
-    /// Hands the schedule to `next` for good as this process exits or, when
-    /// `exiting` is false, as it executes a program that runs outside the
-    /// schedule.
-    pub(crate) unsafe fn process_exit(&mut self, next: Option<TaskChoice>, exiting: bool) {
-        Self::process_exit_impl(next, exiting);
+    /// Hands the schedule to `next` for good as this process departs.
+    pub(crate) unsafe fn process_exit(&mut self, next: Option<TaskChoice>, departure: Departure) {
+        Self::process_exit_impl(next, departure);
     }
 
     pub(crate) unsafe fn execve(
@@ -2132,8 +2143,8 @@ pub(crate) unsafe fn deactivate_current_domain_tasks() {
     }
 }
 
-pub(crate) unsafe fn exit_current_domain(next: Option<TaskChoice>) {
-    ProcessTaskProvider::process_exit_impl(next, true);
+pub(crate) unsafe fn exit_current_domain(next: Option<TaskChoice>, departure: Departure) {
+    ProcessTaskProvider::process_exit_impl(next, departure);
 }
 
 pub(crate) fn default_task_provider() -> ProcessTaskProvider {

@@ -258,7 +258,7 @@ pub(crate) unsafe fn deliver(restartable: bool) -> bool {
     if let Some(sig) = fatal {
         // The signal ends this process as soon as it is unblocked, so hand
         // the schedule on first, as exit does.
-        crate::psched_process_exit();
+        crate::leave_schedule(crate::task_provider::Departure::Exit);
         sigprocmask(libc::SIG_SETMASK, &mask, core::ptr::null_mut());
         let pid = raw_syscall6(libc::SYS_getpid, 0, 0, 0, 0, 0, 0);
         raw_syscall6(libc::SYS_kill, pid, sig.into(), 0, 0, 0, 0);
@@ -293,9 +293,8 @@ pub(crate) unsafe fn interrupts(restartable: bool) -> bool {
         || (record & CORO_HANDLED_RAN != 0 && !(restartable && record & CORO_HANDLED_RESTARTS != 0))
 }
 
-/// Waits in the kernel until process `pid` has died, or at most
-/// `timeout_ms` milliseconds when it is not negative.
-pub(crate) unsafe fn wait_dead(pid: libc::pid_t, timeout_ms: c_int) {
+/// Waits in the kernel until process `pid` has died.
+pub(crate) unsafe fn wait_dead(pid: libc::pid_t) {
     const SYS_PIDFD_OPEN: c_long = 434;
     let fd = raw_syscall6(SYS_PIDFD_OPEN, pid.into(), 0, 0, 0, 0, 0);
     if fd < 0 {
@@ -310,7 +309,7 @@ pub(crate) unsafe fn wait_dead(pid: libc::pid_t, timeout_ms: c_int) {
         libc::SYS_poll,
         &mut pfd as *mut libc::pollfd as c_long,
         1,
-        timeout_ms.into(),
+        -1,
         0,
         0,
         0,
@@ -405,7 +404,7 @@ pub unsafe extern "C" fn psched_kill(pid: libc::pid_t, sig: c_int) -> c_int {
                     crate::task_provider::interrupt_process(slot);
                 }
             } else if sig == libc::SIGKILL {
-                wait_dead(target, -1);
+                wait_dead(target);
                 crate::task_provider::retire_process(slot);
             } else {
                 crate::task_provider::interrupt_process(slot);

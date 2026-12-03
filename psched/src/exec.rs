@@ -327,7 +327,7 @@ pub(crate) unsafe fn execve(
         Ok(None) => {
             // Runs outside the schedule. If the exec fails, the process
             // goes on unscheduled.
-            crate::leave_schedule(false);
+            crate::leave_schedule(crate::task_provider::Departure::Exec);
             with_internal_depth(|| libc::execve(path, argv, envp))
         }
     }

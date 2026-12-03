@@ -289,10 +289,12 @@ time, how fast the connection drains, so how much a write accepts would
 vary between runs of one seed. A modeled `connect` or `accept` therefore
 fixes the socket's send and receive buffers at the sizes they have then.
 Likewise, a process that exits hands the schedule on before the kernel has
-torn it down, so each scheduling decision first waits, up to a second of
-real time, for such processes to die: what their deaths make ready, such as
-a parent's pidfd or the far end of a pipe or socket, is then ready for the
-decision in every run.
+torn it down, so each scheduling decision first waits for such processes to
+die, on their pidfds and without a timeout: what their deaths make ready,
+such as a parent's pidfd or the far end of a pipe or socket, is then ready
+for the decision in every run. By then the process runs no more program
+code, except, when psched is linked into the program, for atexit handlers
+registered before psched started.
 
 `epoll_wait` and `epoll_pwait` wait on the epoll descriptor like a `poll` on
 it, so a wait with a timeout expires in virtual time. `select`,
