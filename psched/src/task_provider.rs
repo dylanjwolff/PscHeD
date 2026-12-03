@@ -807,6 +807,15 @@ mod coro {
             let context = Rc::new(CoroContext::new(tls as usize, task_key, true, clear_tid));
             let context_for_coro = context.clone();
 
+            // The clone syscall gives only the top of the stack, as musl's
+            // pthread_create calls it. Libc reports the stack it allocated,
+            // so the task runs on it: down to the start of the mapping that
+            // holds it, as far as a kernel thread's stack could grow.
+            let stack_size = match stack_size {
+                0 if !stack.is_null() => crate::pshared::mapping_of(stack as usize - 1)
+                    .map_or(0, |(start, _, _)| stack as usize - start),
+                size => size,
+            };
             let coroutine_stack = if stack_size == 0 {
                 CoroStack::owned(2 * 1024 * 1024)
             } else {

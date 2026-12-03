@@ -464,14 +464,15 @@ cargo xtask build all --provider all
 ```
 
 `--provider native` uses native OS tasks. `--provider coro` uses coroutine
-emulation: each process's tasks are coroutines on one kernel thread. Calls
-that name a thread to the kernel (`pthread_getaffinity_np`, `pthread_setaffinity_np`,
+emulation: each process's tasks are coroutines on one kernel thread, each
+running on the stack libc allocated for its thread. Calls that name a thread
+to the kernel (`pthread_getaffinity_np`, `pthread_setaffinity_np`,
 `pthread_getschedparam`, `pthread_setschedparam`, `pthread_setschedprio`,
 `pthread_getname_np`, `pthread_setname_np`, and `pthread_getcpuclockid`)
 name that kernel thread, so every task of a process shares its affinity,
 scheduling policy, name, and CPU clock. If omitted, both providers are
-built. The default profile is
-`release`; pass `--profile debug` for development builds.
+built. The default profile is `release`; pass `--profile debug` for
+development builds.
 
 Artifacts are content-addressed under `target/psched-artifacts`. An unchanged
 psched source tree, libc checkout, provider, profile, and toolchain reuse the
