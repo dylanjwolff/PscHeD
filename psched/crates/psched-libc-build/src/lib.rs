@@ -994,10 +994,10 @@ const NO_ASLR: &str = "no_aslr=\n\
      fi\n";
 
 /// Writes the launcher of a `libc` bundle. It passes the preload to the
-/// bundled loader instead of exporting LD_PRELOAD, so a host program the
-/// application executes outside the schedule does not load the instrumented
-/// libc; psched starts the programs that join the schedule with the same
-/// command (see src/launch.rs and src/exec.rs).
+/// bundled loader instead of exporting LD_PRELOAD, so a program the
+/// application executes does not inherit it; psched starts each executed
+/// program that the loader can start with the same command (see
+/// src/launch.rs and src/exec.rs).
 fn write_runner(path: &Path, libc: Libc) -> Result<()> {
     let launch = libc.launch(
         "$root",

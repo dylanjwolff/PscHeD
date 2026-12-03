@@ -193,7 +193,9 @@ fn executed_programs_hand_the_schedule_back() {
     // A forked child that executes a program must not keep the turn while
     // its parent waits: a dynamically linked program or a `#!` script joins
     // the schedule through the bundled loader, with the runner's environment
-    // even when it gets one of its own, and a static binary runs outside it.
+    // even when it gets one of its own. An uninstrumented static binary
+    // cannot join it, and no process may run outside it, so it keeps the
+    // turn and the execution hangs.
     let glibc = build_instrumented_glibc();
     let temp = temp_dir();
     let source = temp.join("exec.c");
@@ -227,12 +229,16 @@ int main(int argc, char **argv)
     pthread_join(thread, 0);
     char *shell[] = {"/bin/sh", "-c", "echo from-shell; exit 3", 0};
     char *script[] = {argv[1], "arg", 0};
-    char *fixed[] = {argv[2], 0};
     char *missing[] = {"/nonexistent/program", 0};
     /* A program started with an environment of its own, as mod_cgi does. */
     char *own[] = {"ONLY=1", 0};
-    int a = run(shell, 0), b = run(script, own), c = run(fixed, 0), d = run(missing, 0);
-    printf("shell=%d script=%d static=%d missing=%d\n", a, b, c, d);
+    if (argc > 2) {
+        char *fixed[] = {argv[2], 0};
+        printf("static=%d\n", run(fixed, 0));
+        return 0;
+    }
+    int a = run(shell, 0), b = run(script, own), d = run(missing, 0);
+    printf("shell=%d script=%d missing=%d\n", a, b, d);
     return 0;
 }
 "#,
@@ -262,15 +268,28 @@ int main(int argc, char **argv)
         .args(["--kill-after=5s", "30s"])
         .arg(&glibc.preload_runner)
         .arg(&binary)
-        .arg(&script)
-        .arg(&fixed);
+        .arg(&script);
     let output = run(command, "run exec test under the instrumented glibc");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         stdout,
-        "from-shell\nfrom-script arg 1 glibc.pthread.rseq=0\nshell=3 script=4 static=5 missing=127\n",
+        "from-shell\nfrom-script arg 1 glibc.pthread.rseq=0\nshell=3 script=4 missing=127\n",
         "stderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new("timeout")
+        .args(["--kill-after=1s", "3s"])
+        .arg(&glibc.preload_runner)
+        .arg(&binary)
+        .arg(&script)
+        .arg(&fixed)
+        .output()
+        .expect("run static exec test");
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "the static binary ran outside the schedule: {:?}\nstdout:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

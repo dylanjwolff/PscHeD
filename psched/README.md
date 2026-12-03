@@ -355,9 +355,10 @@ mode reaches `fork` differently:
   from where its instrumented libc was loaded, and the runner and psched
   build that command from one definition (`src/launch.rs`). The program
   inherits the runner's disabled address randomization. Any other
-  program, such as a static binary, runs outside the schedule: the process
-  hands the schedule on as if it exited, and its parent waits for it like
-  any descriptor. A clone that shares its parent's memory, such as
+  program, such as a static binary, is executed as it is, still holding the
+  turn: it joins the schedule only if it was instrumented with psched (by
+  the LLVM pass or e9patch), and otherwise the execution hangs. No process
+  under psched runs outside the schedule. A clone that shares its parent's memory, such as
   `posix_spawn`'s child, executes directly. Executing the runner itself
   starts another instrumented program as part of the same execution, such
   as a driver that runs a server and its client as one process tree.

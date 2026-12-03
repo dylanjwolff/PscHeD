@@ -213,9 +213,6 @@ pub(crate) enum Departure {
     /// processes, such as atexit handlers when psched is linked into the
     /// program: nothing waits for it to die but its reaper.
     ExitRunningCode,
-    /// It executes a program that runs outside the schedule, which dies
-    /// whenever it ends; its parent waits for it as for any descriptor.
-    Exec,
 }
 
 /// [`SharedTask::deadline`] of a task not in a timed wait.
@@ -1645,9 +1642,7 @@ impl ProcessTaskProvider {
         }
         (*ps).slots[current as usize].active = 0;
         deactivate_process_tasks(ps, current);
-        if departure != Departure::Exec {
-            record_handed_off(ps, departure == Departure::Exit);
-        }
+        record_handed_off(ps, departure == Departure::Exit);
         process_log(format_args!(
             "pid {} exit slot {}, next slot {} thread {:#x}",
             libc::getpid(),

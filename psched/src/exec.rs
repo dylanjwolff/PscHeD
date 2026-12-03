@@ -9,8 +9,10 @@
 //! program, or the interpreter of a `#!` script, the way the runner does:
 //! through the bundle's loader (see src/launch.rs), provided the program's
 //! ELF interpreter has that loader's name. Any other program, such as a
-//! static binary, runs outside the schedule: the process hands the schedule
-//! on as if it exited, and its parent waits for it like any descriptor.
+//! static binary, is executed as it is, still holding the turn: it joins
+//! the schedule only if it was instrumented with psched (by the LLVM pass or
+//! e9patch), and otherwise the execution hangs. No process escapes the
+//! schedule, since one that ran outside it would make runs differ.
 
 use crate::launch::{Launch, Libc, RUNNER};
 use crate::with_internal_depth;
@@ -191,7 +193,7 @@ impl Bundle {
     }
 
     /// The arguments that start `path`, with arguments `argv`, through the
-    /// bundle's loader, or None when the program cannot join the schedule.
+    /// bundle's loader, or None when the loader cannot start it.
     fn arguments(&self, path: &CStr, argv: &[&CStr]) -> Result<Option<Vec<CString>>, c_int> {
         let rest = argv.iter().skip(1).map(|&a| a.to_owned());
         let program: Vec<CString> = match classify(path)? {
@@ -324,12 +326,7 @@ pub(crate) unsafe fn execve(
                 .task_provider
                 .execve(argv[0], argv.as_ptr(), envp.as_ptr())
         }
-        Ok(None) => {
-            // Runs outside the schedule. If the exec fails, the process
-            // goes on unscheduled.
-            crate::leave_schedule(crate::task_provider::Departure::Exec);
-            with_internal_depth(|| libc::execve(path, argv, envp))
-        }
+        Ok(None) => crate::st().task_provider.execve(path, argv, envp),
     }
 }
 
