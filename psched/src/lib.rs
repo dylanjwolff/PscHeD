@@ -26,6 +26,7 @@ pub use event::{AccessKind, Event, EventKind};
 
 mod fuzzing;
 mod io;
+mod kernel_thread;
 mod locks;
 mod pshared;
 mod seccomp;

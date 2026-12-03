@@ -303,6 +303,16 @@ add_rewrite "__waitpid" "waitpid" "__psched_real_waitpid" "psched_waitpid" "__GI
 # killpg calls __kill, so both names reach psched (see src/signals.rs).
 add_rewrite "__kill" "kill" "__psched_real_kill" "psched_kill" ""
 add_rewrite "__pthread_kill" "pthread_kill" "__psched_real_pthread_kill" "psched_pthread_kill" ""
+# Calls that pass a thread's ID to the kernel, which under coro is one psched
+# made up; psched names the kernel thread instead (see src/kernel_thread.rs).
+add_rewrite "__pthread_getaffinity_np" "pthread_getaffinity_np" "__psched_real_pthread_getaffinity_np" "psched_pthread_getaffinity_np" "__GI___pthread_getaffinity_np"
+add_rewrite "__pthread_setaffinity_new" "pthread_setaffinity_np" "__psched_real_pthread_setaffinity_np" "psched_pthread_setaffinity_np" ""
+add_rewrite "__pthread_getschedparam" "pthread_getschedparam" "__psched_real_pthread_getschedparam" "psched_pthread_getschedparam" "__GI___pthread_getschedparam"
+add_rewrite "__pthread_setschedparam" "pthread_setschedparam" "__psched_real_pthread_setschedparam" "psched_pthread_setschedparam" ""
+add_rewrite "__pthread_setschedprio" "pthread_setschedprio" "__psched_real_pthread_setschedprio" "psched_pthread_setschedprio" ""
+add_rewrite "__pthread_getname_np" "pthread_getname_np" "__psched_real_pthread_getname_np" "psched_pthread_getname_np" ""
+add_rewrite "__pthread_setname_np" "pthread_setname_np" "__psched_real_pthread_setname_np" "psched_pthread_setname_np" ""
+add_rewrite "__pthread_getcpuclockid" "pthread_getcpuclockid" "__psched_real_pthread_getcpuclockid" "psched_pthread_getcpuclockid" ""
 # Every exec function, and posix_spawn's child, calls __execve; psched runs
 # the program through the runner so that it joins the schedule (see
 # src/exec.rs).

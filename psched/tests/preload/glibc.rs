@@ -344,6 +344,36 @@ int main(void)
 }
 
 #[test]
+fn threads_can_ask_the_kernel_about_each_other() {
+    // These calls pass a thread's ID to the kernel. Under coro, libc's
+    // descriptors of the threads it started hold IDs psched made up, which
+    // the kernel answers with ESRCH; a JVM aborts when pthread_getattr_np
+    // fails.
+    let glibc = build_instrumented_glibc();
+    let temp = temp_dir();
+    let source = temp.join("thread-kernel-calls.c");
+    let binary = temp.join("thread-kernel-calls");
+    std::fs::write(&source, include_str!("support/thread_kernel_calls.c"))
+    .expect("write thread kernel call test");
+    let mut command = Command::new("gcc");
+    command.args(["-pthread", "-o"]).arg(&binary).arg(&source);
+    run(command, "build thread kernel call test");
+    let mut command = Command::new("timeout");
+    command
+        .args(["--kill-after=5s", "30s"])
+        .arg(&glibc.preload_runner)
+        .arg(&binary);
+    let output = run(command, "run thread kernel call test");
+    let ok = "getattr=0 on_stack=1 affinity=0 sched=0 cpuclock=0 setname=0 getname=0";
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("self {ok}\nmain {ok}\n"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn ended_threads_free_their_stacks_in_every_run() {
     // glibc gives a new thread the cached stack of an ended detached thread
     // only once the kernel has ended that thread, so the next task waits for
