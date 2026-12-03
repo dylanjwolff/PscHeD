@@ -136,7 +136,7 @@ Useful environment variables:
 | `PSCHED_SCHEDULER` | random | Set to `dfs` for depth-first exploration |
 | `PSCHED_LOG` | unset | Set to `1` to log scheduling decisions |
 | `PSCHED_FUZZ_SCHEDULES` | `5` | Schedules executed for each libFuzzer input |
-| `PSCHED_SECCOMP` | unset | Set to `1` on Linux x86_64 to trap unsupported raw synchronization syscalls and route I/O issued outside psched through the I/O model |
+| `PSCHED_SECCOMP` | unset | Set to `1` on Linux x86_64 to model raw futex syscalls and route I/O issued outside psched through the I/O model |
 
 ## Synchronization and time
 
@@ -146,6 +146,16 @@ Mutexes, condition variables (including `pthread_cond_timedwait` and
 `pthread_once`, and sleeps (`nanosleep`, `clock_nanosleep`, `usleep`,
 `sleep`) are scheduling points. A task blocked on one is not runnable until
 another task releases it.
+
+Raw `futex` calls, which programs that build their own blocking primitives
+make (HotSpot's safepoint barrier, for one), are modeled rather than passed
+to the kernel: through `syscall()` in every mode, and as raw syscall
+instructions under `PSCHED_SECCOMP=1` or e9patch. `FUTEX_WAIT` and
+`FUTEX_WAIT_BITSET` are scheduling points that compare the word and block
+the task in the model, with their timeouts in virtual time; `FUTEX_WAKE` and
+`FUTEX_WAKE_BITSET` wake up to the requested number of blocked tasks, in
+the order they blocked. Other operations, and futexes in memory shared with
+other processes, end the execution with an error.
 
 Deadlines pass in virtual time. A timed wait or sleep expires once the
 virtual clock reaches its deadline. Every scheduling point moves the clock

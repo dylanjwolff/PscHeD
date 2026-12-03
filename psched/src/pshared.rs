@@ -182,7 +182,7 @@ fn last_errno() -> c_int {
 // ── The registry ──────────────────────────────────────────────────────────
 
 /// Whether the mapping holding `addr` is shared, from /proc/self/maps.
-fn in_shared_mapping(addr: usize) -> bool {
+pub(crate) fn in_shared_mapping(addr: usize) -> bool {
     let Ok(maps) = with_internal_depth(|| std::fs::read_to_string("/proc/self/maps")) else {
         return false;
     };

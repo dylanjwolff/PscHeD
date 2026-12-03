@@ -142,6 +142,9 @@ struct State {
     barriers: HashMap<usize, SBarrier>,
     /// Tasks blocked on each semaphore; see `sync`.
     sem_waiters: HashMap<usize, Vec<PthreadT>>,
+    /// Tasks blocked on each futex word, in the order they queued, with the
+    /// bitset each waits for; see `sync`.
+    futex_waiters: HashMap<usize, Vec<(PthreadT, u32)>>,
     rwlocks: HashMap<usize, sync::SRwLock>,
     /// pthread_once controls being initialized, with the tasks waiting.
     once_running: HashMap<usize, Vec<PthreadT>>,
@@ -176,6 +179,7 @@ impl State {
             conds: HashMap::new(),
             barriers: HashMap::new(),
             sem_waiters: HashMap::new(),
+            futex_waiters: HashMap::new(),
             rwlocks: HashMap::new(),
             once_running: HashMap::new(),
             inits: pshared::Inits::default(),
@@ -1093,6 +1097,7 @@ unsafe fn virt_syscall(number: libc::c_long, args: &[libc::c_long; 6]) -> Option
                 _ => -libc::c_long::from(*libc::__errno_location()),
             },
         ),
+        libc::SYS_futex => sync::futex(args, return_address()),
         libc::SYS_clock_gettime => {
             let r = virt::psched_clock_gettime(args[0] as libc::clockid_t, args[1] as *mut _);
             Some(if r == 0 {

@@ -65,15 +65,53 @@ int main(void) {
 
 #elif defined(CASE_SECCOMP_RAW_FUTEX)
 
+#include <errno.h>
 #include <linux/futex.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
-int main(void) {
-    int word = 0;
+/* Futex calls through syscall instructions in the program, which seccomp
+ * traps: psched models them, so a waiter blocks in the model instead of
+ * keeping the turn in the kernel, where nothing could wake it. */
+static int word;
 
+static long raw_futex(int op, int val, const struct timespec *timeout) {
+    long ret;
+    register long r10 __asm__("r10") = (long)timeout;
+    __asm__ __volatile__("syscall"
+                         : "=a"(ret)
+                         : "a"((long)SYS_futex), "D"(&word), "S"((long)op), "d"((long)val),
+                           "r"(r10)
+                         : "rcx", "r11", "memory");
+    return ret;
+}
+
+/* Wakes until it has woken a blocked waiter, so the main thread must have
+ * blocked in the futex. */
+static void *waker(void *arg) {
+    (void)arg;
+    while (raw_futex(FUTEX_WAKE_PRIVATE, 1, NULL) == 0)
+        sched_yield();
+    return NULL;
+}
+
+int main(void) {
     psched_init();
-    syscall(SYS_futex, &word, FUTEX_WAKE, 1, 0, 0, 0);
+    /* Nothing wakes this wait: it times out in virtual time. */
+    struct timespec second = {1, 0};
+    long timed = raw_futex(FUTEX_WAIT_PRIVATE, 0, &second);
+    /* The word is not 0: the wait returns at once. */
+    word = 1;
+    long changed = raw_futex(FUTEX_WAIT_PRIVATE, 0, NULL);
+    word = 0;
+    pthread_t thread;
+    pthread_create(&thread, NULL, waker, NULL);
+    long woken = raw_futex(FUTEX_WAIT_PRIVATE, 0, NULL);
+    pthread_join(thread, NULL);
+    printf("timed=%ld changed=%ld woken=%ld\n", timed, changed, woken);
     return 0;
 }
 
