@@ -526,6 +526,85 @@ int main(void)
 }
 
 #[test]
+fn instrumented_glibc_preload_shared_library_atomics() {
+    // Only the library is instrumented. Its hooks find psched through the
+    // program, as a dynamic section of a library has no DT_DEBUG entry.
+    let source = temp_dir().join("library-atomic.c");
+    std::fs::write(
+        &source,
+        r#"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+
+#ifdef LIBRARY
+static _Atomic int counter;
+int count(void) { return atomic_fetch_add_explicit(&counter, 1, memory_order_seq_cst) + 1; }
+#else
+int count(void);
+static void *worker(void *arg) { (void)arg; count(); return 0; }
+int main(void)
+{
+    pthread_t thread;
+    pthread_create(&thread, 0, worker, 0);
+    count();
+    pthread_join(thread, 0);
+    printf("counter=%d\n", count() - 1);
+    return 0;
+}
+#endif
+"#,
+    )
+    .expect("write library atomic subject");
+    let library = build_binary_instrumentation_case(
+        &source,
+        "libpsched-library-atomic.so",
+        &["LIBRARY"],
+        &[
+            "-shared",
+            "-fPIC",
+            "-Wl,-soname,libpsched-library-atomic.so",
+        ],
+    );
+    let program = build_binary_instrumentation_case(
+        &source,
+        "glibc-preload-library-atomic",
+        &[],
+        &[
+            "-Wl,--no-as-needed",
+            library.to_str().expect("library path"),
+        ],
+    );
+    let Some((instrumented, output_dir, _)) =
+        instrument_binary(&library, "glibc-preload-library-atomic-instrumented")
+    else {
+        return;
+    };
+    let library_dir = output_dir.join("lib");
+    std::fs::create_dir_all(&library_dir).expect("create library dir");
+    std::fs::copy(
+        &instrumented,
+        library_dir.join("libpsched-library-atomic.so"),
+    )
+    .expect("install instrumented library");
+    let output = run_preloaded(
+        &program,
+        &[],
+        &[
+            ("PSCHED_EXTRA_LIBRARY_PATH", library_dir.into_os_string()),
+            ("PSCHED_LOG", OsString::from("1")),
+        ],
+    );
+    assert!(
+        output.stdout.contains("counter=2") && output.stderr.contains("[psched] MemOp(RW"),
+        "instrumented library did not report its atomics:\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr,
+    );
+    assert_clean("instrumented glibc preload library atomics", output);
+}
+
+#[test]
 fn instrumented_glibc_preload_binary_raw_syscall_io() {
     // The subject's own syscall instructions bypass libc, so only the e9patch
     // hook can keep the worker's blocking read from hanging the program.

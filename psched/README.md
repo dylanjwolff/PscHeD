@@ -401,7 +401,11 @@ libraries:
 ```
 
 Run the resulting binary with the matching instrumented libc bundle. The
-exact output paths are reported by the instrumentation script.
+exact output paths are reported by the instrumentation script. An
+instrumented shared library works without the program being instrumented:
+its hooks find psched through the program's dynamic section. Put it where
+the program loads it from, such as a directory in
+`PSCHED_EXTRA_LIBRARY_PATH`, or a copy of a JDK for its `libjvm.so`.
 
 ## Sanitizers and fuzzing
 
