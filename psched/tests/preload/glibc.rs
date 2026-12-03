@@ -342,3 +342,74 @@ int main(void)
     let first = addresses();
     assert_eq!(first, addresses(), "addresses moved between runs");
 }
+
+#[test]
+fn ended_threads_free_their_stacks_in_every_run() {
+    // glibc gives a new thread the cached stack of an ended detached thread
+    // only once the kernel has ended that thread, so the next task waits for
+    // it: otherwise each run's stack addresses would depend on how fast the
+    // kernel ended the thread.
+    let allowed = Command::new("setarch")
+        .args([std::env::consts::ARCH, "-R", "true"])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !allowed {
+        eprintln!("skipped: this host does not allow setarch -R");
+        return;
+    }
+    let glibc = build_instrumented_glibc();
+    let temp = temp_dir();
+    let source = temp.join("stack-reuse.c");
+    let binary = temp.join("stack-reuse");
+    std::fs::write(
+        &source,
+        r#"
+#include <pthread.h>
+#include <stdio.h>
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t done = PTHREAD_COND_INITIALIZER;
+static int finished;
+static void *worker(void *arg)
+{
+    int local;
+    printf("%p\n", (void *)&local);
+    pthread_mutex_lock(&lock);
+    finished++;
+    pthread_cond_signal(&done);
+    pthread_mutex_unlock(&lock);
+    return arg;
+}
+int main(void)
+{
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    for (int i = 0; i < 20; i++) {
+        pthread_t thread;
+        pthread_create(&thread, &attr, worker, 0);
+        pthread_mutex_lock(&lock);
+        while (finished <= i)
+            pthread_cond_wait(&done, &lock);
+        pthread_mutex_unlock(&lock);
+    }
+    return 0;
+}
+"#,
+    )
+    .expect("write stack reuse test");
+    let mut command = Command::new("gcc");
+    command.args(["-pthread", "-o"]).arg(&binary).arg(&source);
+    run(command, "build stack reuse test");
+    let stacks = || {
+        let mut command = Command::new("timeout");
+        command
+            .args(["--kill-after=5s", "30s"])
+            .arg(&glibc.preload_runner)
+            .arg(&binary);
+        String::from_utf8_lossy(&run(command, "run stack reuse test").stdout).into_owned()
+    };
+    let first = stacks();
+    for _ in 0..4 {
+        assert_eq!(first, stacks(), "thread stacks moved between runs");
+    }
+}

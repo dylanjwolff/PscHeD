@@ -304,7 +304,12 @@ die, on their pidfds and without a timeout: what their deaths make ready,
 such as a parent's pidfd or the far end of a pipe or socket, is then ready
 for the decision in every run. By then the process runs no more program
 code, except, when psched is linked into the program, for atexit handlers
-registered before psched started.
+registered before psched started. Threads end the same way under an
+instrumented libc: a thread stays scheduled through libc's teardown, such
+as its TLS destructors and handing back its stack and malloc caches, and
+hands the schedule on at the syscall that ends it. A task of its process
+that runs next first waits until the kernel has ended the thread: glibc
+reuses an ended thread's stack only then.
 
 `epoll_wait` and `epoll_pwait` wait on the epoll descriptor like a `poll` on
 it, so a wait with a timeout expires in virtual time. `select`,

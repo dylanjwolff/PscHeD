@@ -1030,6 +1030,45 @@ pub(crate) fn in_own_slot() -> bool {
     }
 }
 
+/// Threads of this process that handed over the schedule at the syscalls that
+/// end them and may not have ended yet; see [`settle_thread_exits`].
+static EXITED_THREADS: std::sync::Mutex<Vec<libc::pid_t>> = std::sync::Mutex::new(Vec::new());
+
+/// Records that the calling thread hands over the schedule for good and runs
+/// nothing more than the syscalls that end it.
+pub(crate) unsafe fn record_thread_exit() {
+    let tid = crate::seccomp::raw_syscall6(libc::SYS_gettid, 0, 0, 0, 0, 0, 0) as libc::pid_t;
+    EXITED_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(tid);
+}
+
+/// As a task of this process resumes: waits until each thread of the process
+/// that handed over the schedule as it ended (see [`record_thread_exit`])
+/// is gone from the kernel, so that what its end does, such as the kernel
+/// clearing the thread ID that marks its stack free for reuse, has happened
+/// for every task that runs next, however fast the kernel ends the thread.
+/// The thread runs no more program code, so its end depends on no scheduled
+/// task. The kernel offers no descriptor for a thread's end before Linux
+/// 6.9, so this asks whether the thread still exists until it does not.
+pub(crate) unsafe fn settle_thread_exits() {
+    let own = crate::seccomp::raw_syscall6(libc::SYS_gettid, 0, 0, 0, 0, 0, 0) as libc::pid_t;
+    let pid = crate::seccomp::raw_syscall6(libc::SYS_getpid, 0, 0, 0, 0, 0, 0);
+    let mut exited = EXITED_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    // An exiting thread may park on its way out, waiting for the turn to come
+    // back from another process; it does not wait for itself.
+    exited.retain(|&tid| {
+        if tid == own {
+            return true;
+        }
+        while crate::seccomp::raw_syscall6(libc::SYS_tgkill, pid, tid.into(), 0, 0, 0, 0) == 0 {
+            crate::seccomp::raw_syscall6(libc::SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+        }
+        false
+    });
+}
+
 /// Before a scheduling decision: waits until each process that handed over
 /// the schedule as it exited, and runs no more program code, has died, so
 /// that what its death makes ready, such as its parent's pidfd or the far
@@ -1702,6 +1741,7 @@ impl ProcessTaskProvider {
 
     pub(crate) unsafe fn park(&mut self, handle: ParkingHandle) {
         self.inner.park(handle);
+        settle_thread_exits();
     }
 
     pub(crate) unsafe fn global_lock(&mut self) {
