@@ -82,9 +82,8 @@ The launcher selects the bundled dynamic loader and preloads the instrumented
 libc. Applications retain the libc pthread ABI and normal libc thread-local
 storage setup. Thread creation is intercepted at libc's clone boundary.
 The preload goes to the loader's `--preload` option rather than
-`LD_PRELOAD`. The runner exports its own path as `PSCHED_RUNNER`, and a
-scheduled process that executes a program runs it through the runner when
-the runner's loader can load it (see Processes). `system()` and
+`LD_PRELOAD`. A scheduled process that executes a program starts it the
+same way when the bundled loader can load it (see Processes). `system()` and
 `posix_spawn` start their programs uninstrumented with the host libc.
 Forks without `exec` stay instrumented and scheduled.
 
@@ -347,9 +346,13 @@ mode reaches `fork` differently:
   wrapped, and libc's clone boundary routes process-style clones. `execve`
   is wrapped too, and every exec function reaches it. A process keeps its
   psched slot across the exec, and the program joins the schedule in its
-  place: a dynamically linked program whose ELF interpreter the runner's
-  directory holds, or a `#!` script whose interpreter qualifies, runs
-  through `PSCHED_RUNNER`, such as `/bin/sh` that mod_cgi runs. Any other
+  place: a dynamically linked program whose ELF interpreter has the name of
+  the bundled loader, or a `#!` script whose interpreter qualifies, such as
+  `/bin/sh` that mod_cgi runs, starts through the bundled loader with the
+  runner's preload, library path, and environment. psched finds the bundle
+  from where its instrumented libc was loaded, and the runner and psched
+  build that command from one definition (`src/launch.rs`). The program
+  inherits the runner's disabled address randomization. Any other
   program, such as a static binary, runs outside the schedule: the process
   hands the schedule on as if it exited, and its parent waits for it like
   any descriptor. A clone that shares its parent's memory, such as

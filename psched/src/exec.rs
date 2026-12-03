@@ -2,18 +2,19 @@
 //!
 //! A process that executes a program keeps its psched slot, and the new
 //! program joins the schedule in its place, when it loads the instrumented
-//! libc. A program run by the bundle's runner does; one the application
+//! libc. A program the bundle's runner starts does; one the application
 //! executes directly, such as `/bin/sh` for a CGI script, would load the
 //! host libc and keep the turn while nothing hands it back. So when psched
-//! knows the runner (`PSCHED_RUNNER`, which the runner exports), it runs a
-//! dynamically linked program, or the interpreter of a `#!` script, through
-//! the runner, provided the runner's directory holds a loader with the name
-//! of the program's ELF interpreter. Any other program, such as a static
-//! binary, runs outside the schedule: the process hands the schedule on as
-//! if it exited, and its parent waits for it like any descriptor.
+//! runs from a bundle's instrumented libc, it starts a dynamically linked
+//! program, or the interpreter of a `#!` script, the way the runner does:
+//! through the bundle's loader (see src/launch.rs), provided the program's
+//! ELF interpreter has that loader's name. Any other program, such as a
+//! static binary, runs outside the schedule: the process hands the schedule
+//! on as if it exited, and its parent waits for it like any descriptor.
 
+use crate::launch::{Launch, Libc, RUNNER};
 use crate::with_internal_depth;
-use libc::{c_char, c_int};
+use libc::{c_char, c_int, c_void};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::Read;
@@ -114,65 +115,147 @@ fn classify(path: &CStr) -> Result<Image, c_int> {
     Ok(Image::Other)
 }
 
-/// Whether the runner can load a program with ELF interpreter `interpreter`:
-/// its directory holds a loader of that name.
-fn runner_loads(runner: &Path, interpreter: &Path) -> bool {
-    match (runner.parent(), interpreter.file_name()) {
-        (Some(dir), Some(name)) => dir.join(name).is_file(),
-        _ => false,
-    }
+/// The bundle whose instrumented libc this process runs on.
+struct Bundle {
+    /// The bundle's runtime directory, which holds the loader and the
+    /// runner.
+    root: PathBuf,
+    libc: Libc,
 }
 
-/// The arguments that start `path`, with arguments `argv`, through
-/// `runner`, or None when the program cannot join the schedule.
-fn through_runner(
-    runner: &Path,
-    path: &CStr,
-    argv: &[&CStr],
-) -> Result<Option<Vec<CString>>, c_int> {
-    let runner_arg = CString::new(runner.as_os_str().as_bytes()).map_err(|_| libc::ENOEXEC)?;
-    let rest = argv.iter().skip(1).map(|&a| a.to_owned());
-    match classify(path)? {
-        Image::Dynamic(interpreter) if runner_loads(runner, &interpreter) => {
-            let mut args = vec![runner_arg];
-            if let Some(&argv0) = argv.first() {
-                args.push(c"--argv0".to_owned());
-                args.push(argv0.to_owned());
+impl Bundle {
+    /// The bundle psched was loaded from: the file that holds psched's code
+    /// is the instrumented libc in the `lib` directory of a runtime
+    /// directory that holds the loader, or, for musl, whose libc is its
+    /// loader, that loader. None when psched is linked into the program
+    /// itself, as with source annotations.
+    fn current() -> Option<Bundle> {
+        let libc = if cfg!(target_env = "musl") {
+            Libc::Musl
+        } else {
+            Libc::Glibc
+        };
+        // SAFETY: dladdr only fills `info`, for an address in this library.
+        let file = unsafe {
+            let mut info: libc::Dl_info = std::mem::zeroed();
+            if libc::dladdr(Bundle::current as *const c_void, &mut info) == 0
+                || info.dli_fname.is_null()
+            {
+                return None;
             }
-            args.push(path.to_owned());
-            args.extend(rest);
-            Ok(Some(args))
-        }
-        Image::Script {
-            interpreter,
-            argument,
-        } => match classify(&interpreter)? {
-            Image::Dynamic(loader) if runner_loads(runner, &loader) => {
-                // As the kernel starts a script: the interpreter, its
-                // argument, the script, then the script's arguments.
-                let mut args = vec![runner_arg, interpreter];
-                args.extend(argument);
-                args.push(path.to_owned());
-                args.extend(rest);
-                Ok(Some(args))
-            }
-            _ => Ok(None),
-        },
-        _ => Ok(None),
+            PathBuf::from(OsStr::from_bytes(CStr::from_ptr(info.dli_fname).to_bytes()))
+        };
+        let name = file.file_name()?;
+        let root = if name == libc.loader() {
+            file.parent()?
+        } else if name == libc.libc() && file.parent()?.file_name()? == "lib" {
+            file.parent()?.parent()?
+        } else {
+            return None;
+        };
+        let root = std::fs::canonicalize(root).ok()?;
+        let in_bundle =
+            root.join(libc.loader()).is_file() && root.join("lib").join(libc.libc()).is_file();
+        in_bundle.then_some(Bundle { root, libc })
     }
-}
 
-/// The runner the process was started with, if any.
-fn runner() -> Option<PathBuf> {
-    std::env::var_os("PSCHED_RUNNER").map(PathBuf::from)
-}
+    /// Whether the bundle's loader can load a program with ELF interpreter
+    /// `interpreter`.
+    fn loads(&self, interpreter: &Path) -> bool {
+        interpreter.file_name() == Some(OsStr::new(self.libc.loader()))
+    }
 
-/// Whether `path` names `runner` itself, which loads the instrumented libc
-/// on its own.
-fn is_runner(runner: &Path, path: &CStr) -> bool {
-    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
-    let path = Path::new(OsStr::from_bytes(path.to_bytes()));
-    canonical(path).is_some_and(|p| Some(p) == canonical(runner))
+    /// Whether `path` names the bundle's runner or loader, which load the
+    /// instrumented libc on their own.
+    fn is_launcher(&self, path: &CStr) -> bool {
+        let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+        std::fs::canonicalize(path).is_ok_and(|path| {
+            path == self.root.join(RUNNER) || path == self.root.join(self.libc.loader())
+        })
+    }
+
+    /// How the runner would start a program now, with the extra preloads
+    /// and library directories from the environment.
+    fn launch(&self) -> Option<Launch> {
+        let extra = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map_or_else(String::new, |value| value + ":")
+        };
+        Some(self.libc.launch(
+            self.root.to_str()?,
+            &extra("PSCHED_EXTRA_PRELOAD"),
+            &extra("PSCHED_EXTRA_LIBRARY_PATH"),
+        ))
+    }
+
+    /// The arguments that start `path`, with arguments `argv`, through the
+    /// bundle's loader, or None when the program cannot join the schedule.
+    fn arguments(&self, path: &CStr, argv: &[&CStr]) -> Result<Option<Vec<CString>>, c_int> {
+        let rest = argv.iter().skip(1).map(|&a| a.to_owned());
+        let program: Vec<CString> = match classify(path)? {
+            Image::Dynamic(interpreter) if self.loads(&interpreter) => {
+                let mut program = Vec::new();
+                if let Some(&argv0) = argv.first() {
+                    program.push(c"--argv0".to_owned());
+                    program.push(argv0.to_owned());
+                }
+                program.push(path.to_owned());
+                program.extend(rest);
+                program
+            }
+            Image::Script {
+                interpreter,
+                argument,
+            } => match classify(&interpreter)? {
+                Image::Dynamic(loader) if self.loads(&loader) => {
+                    // As the kernel starts a script: the interpreter, its
+                    // argument, the script, then the script's arguments.
+                    let mut program = vec![interpreter];
+                    program.extend(argument);
+                    program.push(path.to_owned());
+                    program.extend(rest);
+                    program
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some(launch) = self.launch() else {
+            return Ok(None);
+        };
+        let c = |s: String| CString::new(s).map_err(|_| libc::ENOEXEC);
+        let mut args = vec![
+            c(launch.loader)?,
+            c"--preload".to_owned(),
+            c(launch.preload)?,
+            c"--library-path".to_owned(),
+            c(launch.library_path)?,
+        ];
+        args.extend(program);
+        Ok(Some(args))
+    }
+
+    /// `envp` with the variables the runner sets for every program.
+    fn environment(&self, envp: &[&CStr]) -> Vec<CString> {
+        let set = self.libc.environment();
+        let mut out: Vec<CString> = envp
+            .iter()
+            .filter(|entry| {
+                !set.iter().any(|(key, _)| {
+                    let bytes = entry.to_bytes();
+                    bytes.starts_with(key.as_bytes()) && bytes.get(key.len()) == Some(&b'=')
+                })
+            })
+            .map(|&entry| entry.to_owned())
+            .collect();
+        out.extend(
+            set.iter()
+                .map(|(key, value)| CString::new(format!("{key}={value}")).expect("no nul")),
+        );
+        out
+    }
 }
 
 /// The arguments of a null-terminated argv array.
@@ -219,22 +302,27 @@ pub(crate) unsafe fn execve(
         crate::depth_enter();
         return fail(-r as c_int);
     }
-    let Some(runner) = with_internal_depth(runner) else {
+    let Some(bundle) = with_internal_depth(Bundle::current) else {
         return crate::st().task_provider.execve(path, argv, envp);
     };
     let program = CStr::from_ptr(path);
-    if with_internal_depth(|| is_runner(&runner, program)) {
+    if with_internal_depth(|| bundle.is_launcher(program)) {
         return crate::st().task_provider.execve(path, argv, envp);
     }
     let argv_list = args(argv);
-    match with_internal_depth(|| through_runner(&runner, program, &argv_list)) {
+    match with_internal_depth(|| bundle.arguments(program, &argv_list)) {
         Err(errno) => fail(errno),
         Ok(Some(joined)) => {
-            let mut ptrs: Vec<*const c_char> = joined.iter().map(|a| a.as_ptr()).collect();
-            ptrs.push(core::ptr::null());
+            let env = with_internal_depth(|| bundle.environment(&args(envp)));
+            let null_terminated = |list: &[CString]| {
+                let mut ptrs: Vec<*const c_char> = list.iter().map(|a| a.as_ptr()).collect();
+                ptrs.push(core::ptr::null());
+                ptrs
+            };
+            let (argv, envp) = (null_terminated(&joined), null_terminated(&env));
             crate::st()
                 .task_provider
-                .execve(ptrs[0], ptrs.as_ptr(), envp)
+                .execve(argv[0], argv.as_ptr(), envp.as_ptr())
         }
         Ok(None) => {
             // Runs outside the schedule. If the exec fails, the process

@@ -21,6 +21,7 @@ use scheduler::{Scheduler, SchedulerImpl};
 mod event;
 mod exec;
 mod files;
+mod launch;
 pub use event::{AccessKind, Event, EventKind};
 
 mod fuzzing;

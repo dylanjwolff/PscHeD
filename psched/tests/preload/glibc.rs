@@ -192,7 +192,8 @@ int main(void)
 fn executed_programs_hand_the_schedule_back() {
     // A forked child that executes a program must not keep the turn while
     // its parent waits: a dynamically linked program or a `#!` script joins
-    // the schedule through the runner, and a static binary runs outside it.
+    // the schedule through the bundled loader, with the runner's environment
+    // even when it gets one of its own, and a static binary runs outside it.
     let glibc = build_instrumented_glibc();
     let temp = temp_dir();
     let source = temp.join("exec.c");
@@ -205,11 +206,14 @@ fn executed_programs_hand_the_schedule_back() {
 #include <sys/wait.h>
 #include <unistd.h>
 static void *worker(void *arg) { return arg; }
-static int run(char *const argv[])
+static int run(char *const argv[], char *const envp[])
 {
     pid_t pid = fork();
     if (pid == 0) {
-        execv(argv[0], argv);
+        if (envp)
+            execve(argv[0], argv, envp);
+        else
+            execv(argv[0], argv);
         _exit(127);
     }
     int status = 0;
@@ -225,7 +229,9 @@ int main(int argc, char **argv)
     char *script[] = {argv[1], "arg", 0};
     char *fixed[] = {argv[2], 0};
     char *missing[] = {"/nonexistent/program", 0};
-    int a = run(shell), b = run(script), c = run(fixed), d = run(missing);
+    /* A program started with an environment of its own, as mod_cgi does. */
+    char *own[] = {"ONLY=1", 0};
+    int a = run(shell, 0), b = run(script, own), c = run(fixed, 0), d = run(missing, 0);
     printf("shell=%d script=%d static=%d missing=%d\n", a, b, c, d);
     return 0;
 }
@@ -236,7 +242,11 @@ int main(int argc, char **argv)
     command.args(["-pthread", "-o"]).arg(&binary).arg(&source);
     run(command, "build exec test");
     let script = temp.join("script.sh");
-    std::fs::write(&script, "#!/bin/sh\necho \"from-script $1\"\nexit 4\n").expect("write script");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho \"from-script $1 $ONLY $GLIBC_TUNABLES\"\nexit 4\n",
+    )
+    .expect("write script");
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .expect("make script executable");
     let fixed = temp.join("static");
@@ -258,7 +268,7 @@ int main(int argc, char **argv)
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         stdout,
-        "from-shell\nfrom-script arg\nshell=3 script=4 static=5 missing=127\n",
+        "from-shell\nfrom-script arg 1 glibc.pthread.rseq=0\nshell=3 script=4 static=5 missing=127\n",
         "stderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
