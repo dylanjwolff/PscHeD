@@ -82,9 +82,10 @@ The launcher selects the bundled dynamic loader and preloads the instrumented
 libc. Applications retain the libc pthread ABI and normal libc thread-local
 storage setup. Thread creation is intercepted at libc's clone boundary.
 The preload goes to the loader's `--preload` option rather than
-`LD_PRELOAD`, so programs the application executes, such as `/bin/sh` from
-`system()`, run uninstrumented with the host libc. Forks without `exec` stay
-instrumented and scheduled.
+`LD_PRELOAD`. A scheduled process that executes a program starts it the
+same way when the bundled loader can load it (see Processes). `system()` and
+`posix_spawn` start their programs uninstrumented with the host libc.
+Forks without `exec` stay instrumented and scheduled.
 
 The instrumented libc covers synchronization operations implemented by libc.
 To make application atomic instructions into scheduling points as well,
@@ -164,7 +165,11 @@ psched blocks signals in a thread while it parks it, so a signal runs only
 once the thread holds the turn and returns to the program. The sender wakes
 the target's tasks blocked on I/O or in a sleep; the woken task runs the
 handler and its call fails with EINTR, or restarts under SA_RESTART (`poll`,
-`epoll_wait`, and sleeps never restart). A signal whose default action ends
+`epoll_wait`, and sleeps never restart). A signal a process sends itself
+runs in the sender unless the sender blocks it; then it wakes the process's
+other tasks the same way, and one that does not block it runs the handler.
+Under the coro provider a process's tasks share one kernel thread, and so
+one signal mask. A signal whose default action ends
 the process hands the schedule on first. Signals do not interrupt mutex,
 semaphore, or condition variable waits, stop signals are not modeled, and
 kernel-generated signals such as SIGCHLD arrive whenever the kernel sends
@@ -279,8 +284,20 @@ close or replace them: `close` of one reports success, `close_range` and
 integration mode guards these calls the way it reaches I/O.
 
 Writes are assumed to fit in the free buffer space once a descriptor reports
-writable. `epoll_wait` and `epoll_pwait` wait on the epoll descriptor like a
-`poll` on it, so a wait with a timeout expires in virtual time. `select`,
+writable. The kernel grows a TCP socket's buffers as it measures, in real
+time, how fast the connection drains, so how much a write accepts would
+vary between runs of one seed. A modeled `connect` or `accept` therefore
+fixes the socket's send and receive buffers at the sizes they have then.
+Likewise, a process that exits hands the schedule on before the kernel has
+torn it down, so each scheduling decision first waits for such processes to
+die, on their pidfds and without a timeout: what their deaths make ready,
+such as a parent's pidfd or the far end of a pipe or socket, is then ready
+for the decision in every run. By then the process runs no more program
+code, except, when psched is linked into the program, for atexit handlers
+registered before psched started.
+
+`epoll_wait` and `epoll_pwait` wait on the epoll descriptor like a `poll` on
+it, so a wait with a timeout expires in virtual time. `select`,
 `ppoll`, `epoll_pwait2`, and opening FIFOs are not modeled.
 
 ### Kernel locks
@@ -329,11 +346,22 @@ mode reaches `fork` differently:
   `syscall()` routes `SYS_fork` and process-style `SYS_clone`.
 - Instrumented libc: the glibc and musl `fork` and `_exit` functions are
   wrapped, and libc's clone boundary routes process-style clones. `execve`
-  is not wrapped, so a program the application executes leaves psched; the
-  bundled libc exports `psched_execve`, which keeps the process in its
-  psched slot across the exec. Call it on the runner to start another
-  instrumented program as part of the same execution, such as a driver
-  that runs a server and its client as one process tree.
+  is wrapped too, and every exec function reaches it. A process keeps its
+  psched slot across the exec, and the program joins the schedule in its
+  place: a dynamically linked program whose ELF interpreter has the name of
+  the bundled loader, or a `#!` script whose interpreter qualifies, such as
+  `/bin/sh` that mod_cgi runs, starts through the bundled loader with the
+  runner's preload, library path, and environment. psched finds the bundle
+  from where its instrumented libc was loaded, and the runner and psched
+  build that command from one definition (`src/launch.rs`). The program
+  inherits the runner's disabled address randomization. Any other
+  program, such as a static binary, is executed as it is, still holding the
+  turn: it joins the schedule only if it was instrumented with psched (by
+  the LLVM pass or e9patch), and otherwise the execution hangs. No process
+  under psched runs outside the schedule. A clone that shares its parent's memory, such as
+  `posix_spawn`'s child, executes directly. Executing the runner itself
+  starts another instrumented program as part of the same execution, such
+  as a driver that runs a server and its client as one process tree.
 - LLVM pass: `psched-atomics<direct-pthread>` rewrites `fork`, `waitpid`,
   `_exit`, `execv`, `execve`, and `syscall`.
 - Binary instrumentation: a raw `fork` or process-style `clone` instruction

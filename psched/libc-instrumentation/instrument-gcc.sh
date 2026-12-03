@@ -303,6 +303,10 @@ add_rewrite "__waitpid" "waitpid" "__psched_real_waitpid" "psched_waitpid" "__GI
 # killpg calls __kill, so both names reach psched (see src/signals.rs).
 add_rewrite "__kill" "kill" "__psched_real_kill" "psched_kill" ""
 add_rewrite "__pthread_kill" "pthread_kill" "__psched_real_pthread_kill" "psched_pthread_kill" ""
+# Every exec function, and posix_spawn's child, calls __execve; psched runs
+# the program through the runner so that it joins the schedule (see
+# src/exec.rs).
+add_rewrite "__execve" "execve" "__psched_real_execve" "psched_execve" ""
 add_rewrite "__libc_fork" "fork" "__psched_real_fork" "psched_fork" "__GI___fork"
 add_io_rewrite "__libc_read" "read" "psched_read"
 add_io_rewrite "__libc_write" "write" "psched_write"

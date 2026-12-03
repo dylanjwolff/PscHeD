@@ -258,7 +258,7 @@ pub(crate) unsafe fn deliver(restartable: bool) -> bool {
     if let Some(sig) = fatal {
         // The signal ends this process as soon as it is unblocked, so hand
         // the schedule on first, as exit does.
-        crate::psched_process_exit();
+        crate::leave_schedule(crate::task_provider::Departure::Exit);
         sigprocmask(libc::SIG_SETMASK, &mask, core::ptr::null_mut());
         let pid = raw_syscall6(libc::SYS_getpid, 0, 0, 0, 0, 0, 0);
         raw_syscall6(libc::SYS_kill, pid, sig.into(), 0, 0, 0, 0);
@@ -393,8 +393,17 @@ pub unsafe extern "C" fn psched_kill(pid: libc::pid_t, sig: c_int) -> c_int {
     crate::sync::kill_point(crate::return_address());
     let r = raw_syscall6(libc::SYS_kill, pid.into(), sig.into(), 0, 0, 0, 0);
     if r == 0 && sig != 0 {
+        let own = crate::st().task_provider.current_domain();
         for (slot, target) in crate::task_provider::kill_targets(pid) {
-            if sig == libc::SIGKILL {
+            if slot == own {
+                // The kernel runs a signal sent to the caller's own process
+                // in the caller, unless the caller blocks it: then another
+                // thread takes it, such as one that a handler without
+                // SA_RESTART must interrupt in a read.
+                if held_mask().is_some_and(|mask| mask & bit(sig) != 0) {
+                    crate::task_provider::interrupt_process(slot);
+                }
+            } else if sig == libc::SIGKILL {
                 wait_dead(target);
                 crate::task_provider::retire_process(slot);
             } else {

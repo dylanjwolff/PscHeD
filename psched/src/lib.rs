@@ -19,7 +19,9 @@ mod scheduler;
 use scheduler::{Scheduler, SchedulerImpl};
 
 mod event;
+mod exec;
 mod files;
+mod launch;
 pub use event::{AccessKind, Event, EventKind};
 
 mod fuzzing;
@@ -37,7 +39,7 @@ mod virt;
 use task_provider::CloneArgs;
 use task_provider::{
     ParkingHandle, ProcessTaskProvider, SwitchMode, SwitchResult, TaskChoice, TaskHandle,
-    deactivate_current_domain_tasks, default_task_provider, exit_current_domain,
+    Departure, deactivate_current_domain_tasks, default_task_provider, exit_current_domain,
 };
 
 // ── Type aliases ──────────────────────────────────────────────────────────
@@ -358,6 +360,7 @@ impl State {
     /// once their descriptors are ready; when no task can run but some wait
     /// on I/O, this waits in the kernel for one of them.
     unsafe fn choose_task(&mut self, caller: PthreadT, avoid_self: bool) -> Option<TaskChoice> {
+        task_provider::settle_exits();
         task_provider::wake_io_waiters(false);
         self.expire_due_waits();
         loop {
@@ -884,6 +887,10 @@ pub(crate) unsafe fn thread_cond_wait(cond: *mut CondT) {
 #[cfg(not(feature = "instrumented-libc"))]
 extern "C" fn process_atexit() {
     unsafe {
+        // Flushes stdio while the process still holds the turn, rather
+        // than after it hands over, when its writes would race the tasks
+        // that run next.
+        libc::fflush(core::ptr::null_mut());
         psched_process_exit();
     }
 }
@@ -931,9 +938,23 @@ pub unsafe extern "C" fn psched_after_fork_child() {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_process_exit() {
+    // Called by the program, or by psched's atexit handler, as the program
+    // goes on to run more code before it dies.
+    leave_schedule(Departure::ExitRunningCode);
+}
+
+/// Hands the schedule on for good as the process departs.
+pub(crate) unsafe fn leave_schedule(departure: Departure) {
     if !INITED.load(Ordering::Acquire) {
-        exit_current_domain(None);
-        return;
+        // A program executed in a scheduled process holds that process's
+        // turn from its start, and may exit before any other call to psched,
+        // as `sh -c 'exit 3'` does: it joins the schedule now so that it
+        // hands the turn on.
+        if std::env::var_os("PSCHED_PROCESS_SLOT").is_none() {
+            exit_current_domain(None, departure);
+            return;
+        }
+        ensure_init();
     }
 
     psched_glock();
@@ -949,13 +970,13 @@ pub unsafe extern "C" fn psched_process_exit() {
     // The exit also drops the process's kernel locks.
     task_provider::wake_lock_waiters();
     let next = st().choose_task(0 as PthreadT, false);
-    st().task_provider.process_exit(next);
+    st().task_provider.process_exit(next, departure);
     psched_gunlock();
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psched_process_exit_status(status: libc::c_int) -> ! {
-    psched_process_exit();
+    leave_schedule(Departure::Exit);
     seccomp::raw_syscall6(libc::SYS_exit_group, status.into(), 0, 0, 0, 0, 0);
     core::hint::unreachable_unchecked()
 }
@@ -1191,7 +1212,7 @@ pub unsafe extern "C" fn psched_execv(
     argv: *const *const libc::c_char,
 ) -> libc::c_int {
     ensure_init();
-    st().task_provider.execv(path, argv)
+    exec::execv(path, argv)
 }
 
 #[unsafe(no_mangle)]
@@ -1201,7 +1222,7 @@ pub unsafe extern "C" fn psched_execve(
     envp: *const *const libc::c_char,
 ) -> libc::c_int {
     ensure_init();
-    st().task_provider.execve(path, argv, envp)
+    exec::execve(path, argv, envp)
 }
 
 #[unsafe(no_mangle)]

@@ -189,6 +189,111 @@ int main(void)
 }
 
 #[test]
+fn executed_programs_hand_the_schedule_back() {
+    // A forked child that executes a program must not keep the turn while
+    // its parent waits: a dynamically linked program or a `#!` script joins
+    // the schedule through the bundled loader, with the runner's environment
+    // even when it gets one of its own. An uninstrumented static binary
+    // cannot join it, and no process may run outside it, so it keeps the
+    // turn and the execution hangs.
+    let glibc = build_instrumented_glibc();
+    let temp = temp_dir();
+    let source = temp.join("exec.c");
+    let binary = temp.join("exec");
+    std::fs::write(
+        &source,
+        r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static void *worker(void *arg) { return arg; }
+static int run(char *const argv[], char *const envp[])
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (envp)
+            execve(argv[0], argv, envp);
+        else
+            execv(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+int main(int argc, char **argv)
+{
+    pthread_t thread;
+    pthread_create(&thread, 0, worker, 0);
+    pthread_join(thread, 0);
+    char *shell[] = {"/bin/sh", "-c", "echo from-shell; exit 3", 0};
+    char *script[] = {argv[1], "arg", 0};
+    char *missing[] = {"/nonexistent/program", 0};
+    /* A program started with an environment of its own, as mod_cgi does. */
+    char *own[] = {"ONLY=1", 0};
+    if (argc > 2) {
+        char *fixed[] = {argv[2], 0};
+        printf("static=%d\n", run(fixed, 0));
+        return 0;
+    }
+    int a = run(shell, 0), b = run(script, own), d = run(missing, 0);
+    printf("shell=%d script=%d missing=%d\n", a, b, d);
+    return 0;
+}
+"#,
+    )
+    .expect("write exec test");
+    let mut command = Command::new("gcc");
+    command.args(["-pthread", "-o"]).arg(&binary).arg(&source);
+    run(command, "build exec test");
+    let script = temp.join("script.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho \"from-script $1 $ONLY $GLIBC_TUNABLES\"\nexit 4\n",
+    )
+    .expect("write script");
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make script executable");
+    let fixed = temp.join("static");
+    std::fs::write(temp.join("static.c"), "int main(void) { return 5; }\n").expect("write static");
+    let mut command = Command::new("gcc");
+    command
+        .args(["-static", "-o"])
+        .arg(&fixed)
+        .arg(temp.join("static.c"));
+    run(command, "build static program");
+    let mut command = Command::new("timeout");
+    command
+        .args(["--kill-after=5s", "30s"])
+        .arg(&glibc.preload_runner)
+        .arg(&binary)
+        .arg(&script);
+    let output = run(command, "run exec test under the instrumented glibc");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout,
+        "from-shell\nfrom-script arg 1 glibc.pthread.rseq=0\nshell=3 script=4 missing=127\n",
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new("timeout")
+        .args(["--kill-after=1s", "3s"])
+        .arg(&glibc.preload_runner)
+        .arg(&binary)
+        .arg(&script)
+        .arg(&fixed)
+        .output()
+        .expect("run static exec test");
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "the static binary ran outside the schedule: {:?}\nstdout:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn runner_keeps_addresses_fixed_across_runs() {
     // Programs hash addresses such as pthread_self, and those hashes steer
     // the schedule, so one seed replays only if every run gets the same
